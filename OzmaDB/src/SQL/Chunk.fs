@@ -103,3 +103,26 @@ type private ChunkApplier(chunk: QueryChunk) =
 let selectExprChunk (chunk: QueryChunk) (select: SelectExpr) : SelectExpr =
     let applier = ChunkApplier chunk
     applier.ApplySelectExpr select
+
+// Sorting only matters for the set of rows when there is a limit.
+let private dropOrderWithoutLimit (orderLimit: OrderLimitClause) =
+    if Option.isNone orderLimit.Limit && Option.isNone orderLimit.Offset then
+        emptyOrderLimitClause
+    else
+        orderLimit
+
+// The same rows, but in any order.
+let unorderedSelectExpr (select: SelectExpr) : SelectExpr =
+    let tree =
+        match select.Tree with
+        | SSelect sel ->
+            SSelect
+                { sel with
+                    OrderLimit = dropOrderWithoutLimit sel.OrderLimit }
+        | SSetOp setOp ->
+            SSetOp
+                { setOp with
+                    OrderLimit = dropOrderWithoutLimit setOp.OrderLimit }
+        | SValues _ as values -> values
+
+    { select with Tree = tree }

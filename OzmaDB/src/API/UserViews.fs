@@ -8,6 +8,7 @@ open Microsoft.EntityFrameworkCore
 
 open OzmaDB.OzmaUtils
 open OzmaDB.Exception
+open OzmaDB.Layout.Types
 open OzmaDB.OzmaQL.AST
 open OzmaDB.OzmaQL.Arguments
 open OzmaDB.OzmaQL.Compile
@@ -65,6 +66,26 @@ let private applyFlags (flags: UserViewFlags) (view: PrefetchedUserView) =
             view
 
     view
+
+let private applyChunk
+    (layout: Layout)
+    (chunk: ResolvedQueryChunk)
+    (compiled: CompiledViewExpr)
+    : ArgumentValuesMap * CompiledViewExpr =
+    let (extraLocalArgs, compiled) =
+        if Option.isSome compiled.RequestLinesNumberPlaceholderId then
+            let (extraLocalArgs, query, baseQuery) =
+                queryExprChunkWithRequestLinesBase layout chunk compiled.Query
+
+            (extraLocalArgs,
+             { compiled with
+                 Query = query
+                 RequestLinesNumberBaseExpression = Some baseQuery.Expression })
+        else
+            let (extraLocalArgs, query) = queryExprChunk layout chunk compiled.Query
+            (extraLocalArgs, { compiled with Query = query })
+
+    (Map.mapKeys PLocal extraLocalArgs, compiled)
 
 type UserViewsAPI(api: IOzmaDBAPI) =
     let rctx = api.Request
@@ -171,24 +192,7 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                             let chunk = Option.defaultValue emptySourceQueryChunk req.Chunk
                             let resolvedChunk = resolveViewExprChunk ctx.Layout compiled chunk
 
-                            let (extraLocalArgs, query, baseQuery) =
-                                if Option.isSome compiled.RequestLinesNumberPlaceholderId then
-                                    queryExprChunkWithRequestLinesBase ctx.Layout resolvedChunk compiled.Query
-                                else
-                                    let (extraLocalArgs, query) = queryExprChunk ctx.Layout resolvedChunk compiled.Query
-
-                                    (extraLocalArgs, query, query)
-
-                            let extraArgValues = Map.mapKeys PLocal extraLocalArgs
-
-                            let compiled =
-                                { compiled with
-                                    Query = query
-                                    RequestLinesNumberBaseExpression =
-                                        if Option.isSome compiled.RequestLinesNumberPlaceholderId then
-                                            Some baseQuery.Expression
-                                        else
-                                            None }
+                            let (extraArgValues, compiled) = applyChunk ctx.Layout resolvedChunk compiled
 
                             let maybeArgs =
                                 Option.map
@@ -244,23 +248,7 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                         let chunk = Option.defaultValue emptySourceQueryChunk req.Chunk
                         let resolvedChunk = resolveViewExprChunk ctx.Layout compiled chunk
 
-                        let (extraLocalArgs, query, baseQuery) =
-                            if Option.isSome compiled.RequestLinesNumberPlaceholderId then
-                                queryExprChunkWithRequestLinesBase ctx.Layout resolvedChunk compiled.Query
-                            else
-                                let (extraLocalArgs, query) = queryExprChunk ctx.Layout resolvedChunk compiled.Query
-                                (extraLocalArgs, query, query)
-
-                        let extraArgValues = Map.mapKeys PLocal extraLocalArgs
-
-                        let compiled =
-                            { compiled with
-                                Query = query
-                                RequestLinesNumberBaseExpression =
-                                    if Option.isSome compiled.RequestLinesNumberPlaceholderId then
-                                        Some baseQuery.Expression
-                                    else
-                                        None }
+                        let (extraArgValues, compiled) = applyChunk ctx.Layout resolvedChunk compiled
 
                         let arguments =
                             convertQueryArguments rctx.GlobalArguments extraArgValues req.Args compiled.Query.Arguments
