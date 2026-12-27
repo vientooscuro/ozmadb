@@ -1614,7 +1614,18 @@ for insert into
                                 return ret
                             }
 
-                        let! ret = anonymousViewsIndex.GetItem(query, ItemCreator(createNew))
+                        let isMiss = ref false
+
+                        let createCached query =
+                            isMiss.Value <- true
+                            createNew query
+
+                        let! ret = anonymousViewsIndex.GetItem(query, ItemCreator(createCached))
+
+                        if isMiss.Value then
+                            OzmaDB.Metrics.anonymousViewCacheMiss ()
+                        else
+                            OzmaDB.Metrics.anonymousViewCacheHit ()
 
                         if not isPrivileged && ret.UserView.UserView.Resolved.Privileged then
                             // Just to throw the exception properly.
