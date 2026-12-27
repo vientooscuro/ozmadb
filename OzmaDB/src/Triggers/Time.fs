@@ -25,12 +25,52 @@ type ClaimedTimeTriggerTask =
       OffsetUnit: TriggerTimeOffsetUnit
       Trigger: TriggerRef
       EventEntity: ResolvedEntityRef
-      RootEntity: ResolvedEntityRef
       RowId: int
       FieldName: FieldName }
 
 let queueTableName = "public.time_trigger_tasks"
 let firedTableName = "public.time_trigger_fired_rows"
+
+/// Tasks of one trigger for one field of one entity.
+type TaskDefinition =
+    { Trigger: TriggerRef
+      EventEntity: ResolvedEntityRef
+      FieldName: FieldName }
+
+let private definitionFields: (string * (TaskDefinition -> string))[] =
+    [| ("trigger_schema", (fun def -> string def.Trigger.Schema))
+       ("trigger_entity_schema", (fun def -> string def.Trigger.Entity.Schema))
+       ("trigger_entity_name", (fun def -> string def.Trigger.Entity.Name))
+       ("trigger_name", (fun def -> string def.Trigger.Name))
+       ("event_entity_schema", (fun def -> string def.EventEntity.Schema))
+       ("event_entity_name", (fun def -> string def.EventEntity.Name))
+       ("field_name", (fun def -> string def.FieldName)) |]
+
+let taskDefinitionColumns = Array.map fst definitionFields
+
+/// Values for `taskDefinitionColumns`.
+let taskDefinitionValues (def: TaskDefinition) : string[] =
+    definitionFields |> Array.map (fun (_, getValue) -> getValue def)
+
+/// Reads the values of `taskDefinitionColumns` back.
+let parseTaskDefinition (values: string[]) : TaskDefinition =
+    let get column =
+        OzmaQLName values.[Array.findIndex (fun name -> name = column) taskDefinitionColumns]
+
+    { Trigger =
+        { Schema = get "trigger_schema"
+          Entity =
+            { Schema = get "trigger_entity_schema"
+              Name = get "trigger_entity_name" }
+          Name = get "trigger_name" }
+      EventEntity =
+        { Schema = get "event_entity_schema"
+          Name = get "event_entity_name" }
+      FieldName = get "field_name" }
+
+/// The unique key of both tables.
+let taskKeyColumns =
+    Array.append taskDefinitionColumns [| "row_id" |] |> String.concat ", "
 
 let triggerRefForEvent (eventEntity: ResolvedEntityRef) (trigger: MergedTrigger) : TriggerRef =
     let entityRef = Option.defaultValue eventEntity trigger.Inherited
@@ -71,23 +111,22 @@ let private parseClaimedTask (row: (SQL.SQLName * SQL.SimpleValueType * SQL.Valu
       EventEntity =
         { Schema = parseName 5
           Name = parseName 6 }
-      RootEntity =
-        { Schema = parseName 7
-          Name = parseName 8 }
-      RowId = parseInt 9
-      FieldName = parseName 10
-      OffsetValue = parseInt 11
+      RowId = parseInt 7
+      FieldName = parseName 8
+      OffsetValue = parseInt 9
       OffsetUnit =
-        match parseName 12 with
+        match parseName 10 with
         | OzmaQLName "MINUTES" -> TTOUMinutes
         | OzmaQLName "HOURS" -> TTOUHours
         | OzmaQLName "DAYS" -> TTOUDays
         | OzmaQLName unit -> failwithf "Invalid time-trigger offset unit: %s" unit
-      DueAt = parseInstant 13
-      Attempts = parseInt 14 }
+      DueAt = parseInstant 11
+      Attempts = parseInt 12 }
 
+/// Tasks that have used all their attempts stay in the queue until they are scheduled again.
 let tryClaimDueTimeTrigger
     (query: QueryConnection)
+    (maxAttempts: int)
     (leaseSeconds: int)
     (cancellationToken: CancellationToken)
     : Task<ClaimedTimeTriggerTask option> =
@@ -99,6 +138,7 @@ WITH claimed AS (
   SELECT id
   FROM %s
   WHERE due_at <= transaction_timestamp()
+    AND attempts < %s
     AND (locked_until IS NULL OR locked_until < transaction_timestamp())
   ORDER BY due_at, id
   LIMIT 1
@@ -117,8 +157,6 @@ RETURNING
   q.trigger_name,
   q.event_entity_schema,
   q.event_entity_name,
-  q.root_entity_schema,
-  q.root_entity_name,
   q.row_id,
   q.field_name,
   q.offset_value,
@@ -127,6 +165,7 @@ RETURNING
   q.attempts
 """
                 queueTableName
+                (SQL.renderSqlInt maxAttempts)
                 queueTableName
                 (SQL.renderSqlInt leaseSeconds)
 
@@ -190,20 +229,12 @@ SELECT
   due_at,
   transaction_timestamp()
 FROM moved
-ON CONFLICT (
-  trigger_schema,
-  trigger_entity_schema,
-  trigger_entity_name,
-  trigger_name,
-  event_entity_schema,
-  event_entity_name,
-  row_id,
-  field_name
-) DO NOTHING
+ON CONFLICT (%s) DO NOTHING
 """
                 queueTableName
                 (SQL.renderSqlInt taskId)
                 firedTableName
+                taskKeyColumns
 
         let! _ = query.ExecuteNonQuery q Map.empty cancellationToken
         return ()
@@ -217,14 +248,6 @@ let failClaimedTimeTrigger
     (cancellationToken: CancellationToken)
     : Task =
     task {
-        let retrySeconds = min 300 (max 5 (attempts * 5))
-        let maxErrorLength = 3000
-
-        let safeError =
-            if String.IsNullOrEmpty(error) then "unknown"
-            elif error.Length <= maxErrorLength then error
-            else error.Substring(0, maxErrorLength)
-
         let q =
             sprintf
                 """
@@ -232,12 +255,14 @@ UPDATE %s
 SET due_at = transaction_timestamp() + make_interval(secs => %s),
     locked_until = NULL,
     last_error = %s
-WHERE id = %s
+WHERE id = %s AND attempts = %s
 """
                 queueTableName
-                (SQL.renderSqlInt retrySeconds)
-                (SQL.renderSqlString safeError)
+                (SQL.renderSqlInt (min 300 (attempts * 5)))
+                (SQL.renderSqlErrorText error)
                 (SQL.renderSqlInt taskId)
+                // The row may have been scheduled anew in the meantime.
+                (SQL.renderSqlInt attempts)
 
         let! _ = query.ExecuteNonQuery q Map.empty cancellationToken
         return ()

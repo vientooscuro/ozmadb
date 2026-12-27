@@ -36,11 +36,13 @@ first run). Without `--background` the server runs in the foreground; `--stop` s
 Then run the tests and stop the server:
 
 ```sh
-tests/introspection/.venv/bin/pytest tests/introspection
+OZMADB_TEST_MAX_USERS=20 tests/introspection/.venv/bin/pytest tests/introspection
 tests/introspection/run_server.sh --stop
 ```
 
 Set `OZMADB_TEST_URL` to target another server. The suite is skipped if the server is unreachable.
+`OZMADB_TEST_MAX_USERS` must be the `maxUsers` quota of the instance (20 in the test config); without it the quota test
+is skipped. `test_dry_run_statement_timeout_kind` waits for the 30 second statement timeout.
 The `test_schema` fixture creates the `mcp_test` schema and removes it on teardown.
 
 `dev/config.introspection-test.json` sets `ozmaDB.introspection.allowFullDryRun` to `true`, so the `mode: "full"`
@@ -62,6 +64,20 @@ read-only mode, such as `pg_terminate_backend`/`pg_cancel_backend` on other sess
 The raw SQL response is capped at 16 MB of text, where every cell (NULL included) also counts as 16 characters;
 past the cap the result is truncated with a `result_too_large` error. json/jsonb values longer than 64 KB are not
 parsed: they are returned as strings, and their column gets `"jsonAsText": true`.
+
+## Search
+
+`GET /introspection/search` returns matches sorted by kind, schema, name, part, entity and position, and stops as soon
+as it finds more than `limit` of them (`"truncated": true`). `regex` and `caseSensitive` accept the usual flag
+spellings (`true`, `1`, `yes`, a bare `?regex`). A regular expression may spend 500 ms on each source, otherwise the
+search fails with `regex_timeout`. Column rules of roles are reported with `part` set to `fields.<name>.<rule>`.
+
+## Dry run results
+
+A dry run reports `ok: false` whenever `POST /transaction` with the same body would fail to commit. Instance quotas are
+checked too (`quota_exceeded`). With `forceAllowBroken`, `mode: "full"` runs every user view and lists the failing ones
+in `brokenObjects`, still with `ok: true`. A statement that exceeds the 30 second limit of a full dry run is reported as
+`timeout`, a lock wait over 2 seconds as `lock_timeout`; neither limit exists in a real transaction.
 
 ## Dry run side effects
 

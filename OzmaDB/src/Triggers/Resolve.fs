@@ -23,8 +23,8 @@ let private checkName (OzmaQLName name) : unit =
     if not <| goodName name then
         raisef ResolveTriggersException "Invalid role name"
 
-type private Phase1Resolver(layout: Layout, forceAllowBroken: bool) =
-    let resolveTrigger (entity: ResolvedEntity) (trigger: SourceTrigger) : ResolvedTrigger =
+type private Phase1Resolver(isSystemSchema: SchemaName -> bool, layout: Layout, forceAllowBroken: bool) =
+    let resolveTrigger (triggerSchema: SchemaName) (entity: ResolvedEntity) (trigger: SourceTrigger) : ResolvedTrigger =
         if entity.InsertedInternally && trigger.OnInsert then
             raisef ResolveTriggersException "INSERT triggers are disabled for this entity"
 
@@ -91,6 +91,16 @@ type private Phase1Resolver(layout: Layout, forceAllowBroken: bool) =
             | FTScalar SFTDateTime -> ()
             | _ -> raisef ResolveTriggersException "TIME triggers are only supported for datetime fields: %O" fieldName
 
+        // Tables of system entities are migrated separately and never get the SQL triggers that fill the queue.
+        // Triggers that are already there keep their other events, so that existing databases still start.
+        let timeFields =
+            if Set.isEmpty timeFields || not (isSystemSchema entity.Root.Schema) then
+                timeFields
+            elif trigger.AllowBroken || isSystemSchema triggerSchema then
+                Set.empty
+            else
+                raisef ResolveTriggersException "TIME triggers are not supported for system entities"
+
         { Priority = trigger.Priority
           Time = trigger.Time
           OnInsert = trigger.OnInsert
@@ -102,12 +112,16 @@ type private Phase1Resolver(layout: Layout, forceAllowBroken: bool) =
           Procedure = trigger.Procedure
           AllowBroken = trigger.AllowBroken }
 
-    let resolveTriggersEntity (entity: ResolvedEntity) (entityTriggers: SourceTriggersEntity) : TriggersEntity =
+    let resolveTriggersEntity
+        (triggerSchema: SchemaName)
+        (entity: ResolvedEntity)
+        (entityTriggers: SourceTriggersEntity)
+        : TriggersEntity =
         let mapTrigger name (trigger: SourceTrigger) =
             try
                 try
                     checkName name
-                    Ok <| resolveTrigger entity trigger
+                    Ok <| resolveTrigger triggerSchema entity trigger
                 with :? ResolveTriggersException as e when trigger.AllowBroken || forceAllowBroken ->
                     Error
                         { Error = e
@@ -117,7 +131,11 @@ type private Phase1Resolver(layout: Layout, forceAllowBroken: bool) =
 
         { Triggers = entityTriggers.Triggers |> Map.map mapTrigger }
 
-    let resolveTriggersSchema (schema: ResolvedSchema) (schemaTriggers: SourceTriggersSchema) : TriggersSchema =
+    let resolveTriggersSchema
+        (triggerSchema: SchemaName)
+        (schema: ResolvedSchema)
+        (schemaTriggers: SourceTriggersSchema)
+        : TriggersSchema =
         let mapEntity name entityTriggers =
             try
                 let entity =
@@ -125,13 +143,13 @@ type private Phase1Resolver(layout: Layout, forceAllowBroken: bool) =
                     | Some entity when not entity.IsHidden -> entity
                     | _ -> raisef ResolveTriggersException "Unknown entity name"
 
-                resolveTriggersEntity entity entityTriggers
+                resolveTriggersEntity triggerSchema entity entityTriggers
             with e ->
                 raisefWithInner ResolveTriggersException e "In triggers entity %O" name
 
         { Entities = schemaTriggers.Entities |> Map.map mapEntity }
 
-    let resolveTriggersDatabase (db: SourceTriggersDatabase) : TriggersDatabase =
+    let resolveTriggersDatabase (triggerSchema: SchemaName) (db: SourceTriggersDatabase) : TriggersDatabase =
         let mapSchema name schemaTriggers =
             try
                 let schema =
@@ -139,7 +157,7 @@ type private Phase1Resolver(layout: Layout, forceAllowBroken: bool) =
                     | None -> raisef ResolveTriggersException "Unknown schema name"
                     | Some schema -> schema
 
-                resolveTriggersSchema schema schemaTriggers
+                resolveTriggersSchema triggerSchema schema schemaTriggers
             with e ->
                 raisefWithInner ResolveTriggersException e "In triggers schema %O" name
 
@@ -153,7 +171,7 @@ type private Phase1Resolver(layout: Layout, forceAllowBroken: bool) =
                 if not <| Map.containsKey name layout.Schemas then
                     raisef ResolveTriggersException "Unknown schema name"
 
-                resolveTriggersDatabase db
+                resolveTriggersDatabase name db
             with e ->
                 raisefWithInner ResolveTriggersException e "In schema %O" name
 
@@ -161,6 +179,11 @@ type private Phase1Resolver(layout: Layout, forceAllowBroken: bool) =
 
     member this.ResolveTriggers triggers = resolveTriggers triggers
 
-let resolveTriggers (layout: Layout) (forceAllowBroken: bool) (source: SourceTriggers) : ResolvedTriggers =
-    let phase1 = Phase1Resolver(layout, forceAllowBroken)
+let resolveTriggers
+    (isSystemSchema: SchemaName -> bool)
+    (layout: Layout)
+    (forceAllowBroken: bool)
+    (source: SourceTriggers)
+    : ResolvedTriggers =
+    let phase1 = Phase1Resolver(isSystemSchema, layout, forceAllowBroken)
     phase1.ResolveTriggers source

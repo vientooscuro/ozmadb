@@ -8,6 +8,7 @@ open Microsoft.Extensions.Logging
 open OzmaDB.OzmaUtils
 open OzmaDB.Exception
 open OzmaDB.Layout.Types
+open OzmaDB.Operations.Changes
 open OzmaDB.Operations.Update
 open OzmaDB.Operations.SaveRestore
 open OzmaDB.API.Types
@@ -41,7 +42,14 @@ type SaveRestoreAPI(api: IOzmaDBAPI) =
             | None -> return Ok()
             | Some customEntities ->
                 try
-                    do! restoreCustomEntities layout ctx.Transaction customEntities ctx.CancellationToken
+                    let! restored = restoreCustomEntities layout ctx.Transaction customEntities ctx.CancellationToken
+
+                    for entityRef in restored do
+                        layout.FindEntity entityRef
+                        |> Option.iter (fun entity -> ctx.Changes.Invalidate entity.Root)
+
+                        invalidateCascades layout ctx.Changes entityRef
+
                     return Ok()
                 with :? RestoreSchemaException as e ->
                     let msg = sprintf "Error during restoring custom entities: %s" (fullUserMessage e)
@@ -101,8 +109,12 @@ type SaveRestoreAPI(api: IOzmaDBAPI) =
                                 return Ok <| Map.add name schema results
                         }
 
-                    let! result = schemas |> Seq.foldResultTask runOne Map.empty
-                    return Result.map (fun schemas -> { Schemas = schemas }) result
+                    try
+                        let! result = schemas |> Seq.foldResultTask runOne Map.empty
+                        return Result.map (fun schemas -> { Schemas = schemas }) result
+                    with :? RestoreSchemaException as e when e.IsUserException ->
+                        logger.LogError(e, "Failed to save schemas")
+                        return Error <| RSERequest(fullUserMessage e)
             }
 
     member this.RestoreSchemas(req: RestoreSchemasRequest) : Task<Result<unit, RestoreErrorInfo>> =

@@ -277,110 +277,81 @@ let resolveViewExprChunk (layout: Layout) (viewExpr: CompiledViewExpr) (chunk: S
     let columns = viewExpr.Columns |> Seq.mapMaybe getOneColumn |> Map.ofSeq
     genericResolveChunk layout columns chunk
 
+let private compileChunk
+    (layout: Layout)
+    (chunk: ResolvedQueryChunk)
+    (arguments: QueryArguments)
+    : LocalArgumentsMap * QueryArguments * SQL.QueryChunk =
+    let argValues = Map.empty: LocalArgumentsMap
+
+    let (argValues, arguments, sqlOffset) =
+        maybeAddAnonymousInt chunk.Offset argValues arguments
+
+    let (argValues, arguments, sqlLimit) =
+        maybeAddAnonymousInt chunk.Limit argValues arguments
+
+    let (argValues, arguments, sqlWhere) =
+        match chunk.Where with
+        | None -> (argValues, arguments, None)
+        | Some where ->
+            let foldArgs (argValues, arguments, chunkArguments) (name, argValue) =
+                let argumentInfo = OrderedMap.find (PLocal name) where.Arguments
+                let (argId, anonName, arguments) = addAnonymousArgument argumentInfo arguments
+                let chunkArguments = Map.add anonName name chunkArguments
+                let argValues = Map.add anonName argValue argValues
+                (argValues, arguments, chunkArguments)
+
+            let (argValues, arguments, chunkArguments) =
+                Seq.fold foldArgs (argValues, arguments, Map.empty) (Map.toSeq where.ArgumentValues)
+
+            let (arguments, compiled) =
+                compileWhereExpr layout arguments chunkArguments where.Expression
+
+            (argValues, arguments, Some compiled)
+
+    let sqlChunk =
+        { Offset = sqlOffset
+          Limit = sqlLimit
+          Where = sqlWhere }
+        : SQL.QueryChunk
+
+    (argValues, arguments, sqlChunk)
+
 let queryExprChunk
     (layout: Layout)
     (chunk: ResolvedQueryChunk)
     (query: Query<SQL.SelectExpr>)
     : LocalArgumentsMap * Query<SQL.SelectExpr> =
-    let argValues = Map.empty: LocalArgumentsMap
-    let arguments = query.Arguments
-
-    let (argValues, arguments, sqlOffset) =
-        maybeAddAnonymousInt chunk.Offset argValues arguments
-
-    let (argValues, arguments, sqlLimit) =
-        maybeAddAnonymousInt chunk.Limit argValues arguments
-
-    let (argValues, arguments, sqlWhere) =
-        match chunk.Where with
-        | None -> (argValues, arguments, None)
-        | Some where ->
-            let foldArgs (argValues, arguments, chunkArguments) (name, argValue) =
-                let argumentInfo = OrderedMap.find (PLocal name) where.Arguments
-                let (argId, anonName, arguments) = addAnonymousArgument argumentInfo arguments
-                let chunkArguments = Map.add anonName name chunkArguments
-                let argValues = Map.add anonName argValue argValues
-                (argValues, arguments, chunkArguments)
-
-            let (argValues, arguments, chunkArguments) =
-                Seq.fold foldArgs (argValues, arguments, Map.empty) (Map.toSeq where.ArgumentValues)
-
-            let (arguments, compiled) =
-                compileWhereExpr layout arguments chunkArguments where.Expression
-
-            (argValues, arguments, Some compiled)
-
-    let sqlChunk =
-        { Offset = sqlOffset
-          Limit = sqlLimit
-          Where = sqlWhere }
-        : SQL.QueryChunk
-
-    let queryExpr = SQL.selectExprChunk sqlChunk query.Expression
+    let (argValues, arguments, sqlChunk) = compileChunk layout chunk query.Arguments
 
     let res =
         { Arguments = arguments
-          Expression = queryExpr }
+          Expression = SQL.selectExprChunk sqlChunk query.Expression }
         : Query<SQL.SelectExpr>
 
     (argValues, res)
 
+// Also returns the query for all rows that match the chunk, ignoring its offset and limit.
 let queryExprChunkWithRequestLinesBase
     (layout: Layout)
     (chunk: ResolvedQueryChunk)
     (query: Query<SQL.SelectExpr>)
     : LocalArgumentsMap * Query<SQL.SelectExpr> * Query<SQL.SelectExpr> =
-    let argValues = Map.empty: LocalArgumentsMap
-    let arguments = query.Arguments
-
-    let (argValues, arguments, sqlOffset) =
-        maybeAddAnonymousInt chunk.Offset argValues arguments
-
-    let (argValues, arguments, sqlLimit) =
-        maybeAddAnonymousInt chunk.Limit argValues arguments
-
-    let (argValues, arguments, sqlWhere) =
-        match chunk.Where with
-        | None -> (argValues, arguments, None)
-        | Some where ->
-            let foldArgs (argValues, arguments, chunkArguments) (name, argValue) =
-                let argumentInfo = OrderedMap.find (PLocal name) where.Arguments
-                let (argId, anonName, arguments) = addAnonymousArgument argumentInfo arguments
-                let chunkArguments = Map.add anonName name chunkArguments
-                let argValues = Map.add anonName argValue argValues
-                (argValues, arguments, chunkArguments)
-
-            let (argValues, arguments, chunkArguments) =
-                Seq.fold foldArgs (argValues, arguments, Map.empty) (Map.toSeq where.ArgumentValues)
-
-            let (arguments, compiled) =
-                compileWhereExpr layout arguments chunkArguments where.Expression
-
-            (argValues, arguments, Some compiled)
-
-    let sqlChunk =
-        { Offset = sqlOffset
-          Limit = sqlLimit
-          Where = sqlWhere }
-        : SQL.QueryChunk
-
-    let sqlChunkWithoutLimit =
-        { Offset = None
-          Limit = None
-          Where = sqlWhere }
-        : SQL.QueryChunk
-
-    let queryExpr = SQL.selectExprChunk sqlChunk query.Expression
-    let baseExpr = SQL.selectExprChunk sqlChunkWithoutLimit query.Expression
+    let (argValues, arguments, sqlChunk) = compileChunk layout chunk query.Arguments
 
     let res =
         { Arguments = arguments
-          Expression = queryExpr }
+          Expression = SQL.selectExprChunk sqlChunk query.Expression }
         : Query<SQL.SelectExpr>
+
+    let baseChunk =
+        { sqlChunk with
+            Offset = None
+            Limit = None }
 
     let baseRes =
         { Arguments = arguments
-          Expression = baseExpr }
+          Expression = SQL.selectExprChunk baseChunk (SQL.unorderedSelectExpr query.Expression) }
         : Query<SQL.SelectExpr>
 
     (argValues, res, baseRes)

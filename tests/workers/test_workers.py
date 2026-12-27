@@ -1,6 +1,9 @@
+import gzip
 import os
+import socket
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,6 +15,11 @@ import pytest
 BASE_URL = os.environ.get("OZMADB_TEST_URL", "http://127.0.0.1:5099")
 DATABASE_URL = os.environ.get("OZMADB_TEST_DATABASE_URL", "postgresql://ozmadb_worker_test:ozmadb_worker_test@localhost:55439/ozmadb_worker_test")
 SCHEMA = "worker_test"
+
+# Instances of dev/config.worker-test.json: one that never answers and one that belongs to another region.
+CUSTOM_SERVER = "OZMADB_TEST_URL" in os.environ
+SLOW_PORT = int(os.environ.get("OZMADB_TEST_SLOW_PORT", 0 if CUSTOM_SERVER else 55441))
+FOREIGN_PORT = int(os.environ.get("OZMADB_TEST_FOREIGN_PORT", 0 if CUSTOM_SERVER else 55442))
 
 
 def check(resp):
@@ -28,6 +36,11 @@ def queue_rows(query):
     """Queue tables are not visible from OzmaQL."""
     with psycopg.connect(DATABASE_URL) as conn:
         return [list(row) for row in conn.execute(query).fetchall()]
+
+
+def queue_execute(query):
+    with psycopg.connect(DATABASE_URL) as conn:
+        conn.execute(query)
 
 
 def transaction(client, *operations):
@@ -67,17 +80,24 @@ def instant(minutes):
 @pytest.fixture(scope="module")
 def receiver():
     requests = []
+    huge_body = gzip.compress(b"0" * (64 * 1024 * 1024))
 
     class Handler(BaseHTTPRequestHandler):
         def handle_any(self):
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
             requests.append((self.command, self.path, body))
             time.sleep(0.3)
-            self.send_response(500 if self.path == "/fail" else 200)
+            self.send_response(500 if self.path.startswith("/fail") else 200)
+            if self.path.startswith("/huge"):
+                self.send_header("Content-Encoding", "gzip")
             self.end_headers()
-            self.wfile.write(b"{}")
+            bodies = {"/huge": huge_body, "/huge-outbox": huge_body, "/nul": b"a\0b"}
+            try:
+                self.wfile.write(bodies.get(self.path, b"{}"))
+            except OSError:
+                pass  # OzmaDB closes the connection when the body is too large.
 
-        do_GET = do_POST = handle_any
+        do_GET = do_POST = do_PUT = handle_any
 
         def log_message(self, *args):
             pass
@@ -151,7 +171,54 @@ def client():
 """
     action("request_and_increment", "await OzmaDB.httpRequest({ method: args.method, url: args.url, retries: 0 });" + increment)
     action("enqueue", "await OzmaDB.enqueueHttpRequest({ url: args.url, body: args.body, maxRetries: args.maxRetries });")
+    failing_id = entity("failing", start_at="datetime")
+    insert(
+        client,
+        "public",
+        "triggers",
+        schema_id=schema_id,
+        trigger_entity_id=failing_id,
+        name="always_fails",
+        time="AFTER",
+        on_time_fields=["start_at"],
+        procedure="export default async function handler(event) { throw new Error('Expected failure'); }",
+    )
+
+    action("request", "return await OzmaDB.httpRequest(args);")
+    action("fail", "throw new Error('Expected failure');")
+    # The request gives the test time to make a conflicting change.
+    action(
+        "conflicting_increment",
+        f"""OzmaDB.writeEvent({{ marker: args.marker }});
+    const rows = (await OzmaDB.getUserView({{ type: 'anonymous', query: 'select id, value from {SCHEMA}.counter' }})).result.rows;
+    const [id, value] = rows[0].values.map(v => v.value);
+    await OzmaDB.httpRequest({{ url: args.gate }});
+    await OzmaDB.updateEntry({entity_ref}, id, {{ value: value + 1 }});""",
+    )
+    action(
+        "enqueue_with_callback",
+        f"""await OzmaDB.enqueueHttpRequest({{
+        url: args.url, onResponse: {{ schema: '{SCHEMA}', name: args.callback, args: args.args }} }});""",
+    )
+    log_ref = f"{{ schema: '{SCHEMA}', name: 'log' }}"
+    action(
+        "insert_and_fail",
+        f"await OzmaDB.insertEntry({log_ref}, {{ field: 'partial' }}); throw new Error('Expected failure');",
+    )
+    action(
+        "insert_and_abort",
+        f"""await OzmaDB.insertEntry({log_ref}, {{ field: 'partial' }});
+    try {{ await OzmaDB.runCommand('update {SCHEMA}.counter set value = 1 / (value - value)'); }} catch (e) {{ }}""",
+    )
+    action("hang_in_loop", f"await OzmaDB.insertEntry({log_ref}, {{ field: 'partial' }}); for (;;) {{}}")
+    action("hang_at_once", "for (;;) {}")
+    action(
+        "hang_after_error",
+        """for (;;) { try { await OzmaDB.httpRequest({ url: args.url + '-loop' }); } catch (e) { for (;;) {} } }""",
+    )
+    action("finish_with_warning", "OzmaDB.finishWith('warning', null, 'Expected warning');")
     action("mute", "OzmaDB.muteEvents(); return { muted: true };")
+    action("write_event_and_fail", "OzmaDB.writeEvent({ marker: args.marker }); throw new Error('Expected failure');")
     action("write_event", "OzmaDB.writeEvent({ marker: args.marker });")
 
     role_id = insert(client, "public", "roles", schema_id=schema_id, name="limited")
@@ -215,7 +282,8 @@ def test_updating_one_time_field_does_not_refire_another(client):
 
     update(client, "events", id, end_at=instant(120))
     update(client, "events", id, title="changed")
-    time.sleep(3)
+    # Longer than the maximum idle delay of the workers.
+    time.sleep(6)
     assert rows(client, count) == [["1"]]
 
     tasks = f"select field_name from public.time_trigger_tasks where row_id = {id}"
@@ -293,34 +361,141 @@ def test_rolled_back_changes_are_not_scheduled(client, clean_tasks):
     assert task_queue() == []
 
 
-def test_changing_a_trigger_updates_the_queue(client, clean_tasks):
-    future = insert(client, SCHEMA, "tasks", due=instant(300))
-    fired = insert(client, SCHEMA, "tasks", due=instant(-300))
-    wait_for(lambda: len(task_queue("fired")) == 1)
-    (trigger,) = rows(client, "select id from public.triggers where name = 'on_due'")
+def change_trigger(client, id, **fields):
     entity = {"schema": "public", "name": "triggers"}
+    transaction(client, {"type": "update", "entity": entity, "id": id, "fields": fields})
 
-    def change(**fields):
-        transaction(client, {"type": "update", "entity": entity, "id": trigger[0], "fields": fields})
 
-    change(on_time_offset_value=2)
+@pytest.fixture
+def on_due(client):
+    """Id of the trigger on tasks. Its settings are restored after the test."""
+    ((id,),) = rows(client, "select id from public.triggers where name = 'on_due'")
+    yield id
+    change_trigger(client, id, name="on_due", on_time_fields=["due"], on_time_offset_value=1)
+
+
+def test_changing_a_trigger_updates_the_queue(client, clean_tasks, on_due):
+    future = insert(client, SCHEMA, "tasks", due=instant(300))
+    # Fires at once because of the offset, although its time is still ahead.
+    fired = insert(client, SCHEMA, "tasks", due=instant(30))
+    wait_for(lambda: [row[0] for row in task_queue("fired")] == [fired])
+
+    change_trigger(client, on_due, on_time_offset_value=2)
     assert task_queue() == [[future, "tasks", 180]]
 
     # Without the trigger nothing is scheduled. When it is back, only future rows are.
-    change(on_time_fields=[])
+    change_trigger(client, on_due, on_time_fields=[])
     assert task_queue() == []
-    past = insert(client, SCHEMA, "tasks", due=instant(-60))
-    change(on_time_fields=["due"], on_time_offset_value=1)
+    insert(client, SCHEMA, "tasks", due=instant(-60))
+    change_trigger(client, on_due, on_time_fields=["due"], on_time_offset_value=1)
     assert task_queue() == [[future, "tasks", 240]]
-    assert fired != past
+
+    # Without the offset the fired row is due in the future, but it must not run twice.
+    change_trigger(client, on_due, on_time_fields=[])
+    change_trigger(client, on_due, on_time_fields=["due"], on_time_offset_value=0)
+    assert task_queue() == [[future, "tasks", 300]]
+
+
+def test_renaming_a_trigger_moves_future_tasks(client, clean_tasks, on_due):
+    future = insert(client, SCHEMA, "tasks", due=instant(300))
+    insert(client, SCHEMA, "tasks", due=instant(-300))
+    wait_for(lambda: len(task_queue("fired")) == 1)
+
+    change_trigger(client, on_due, name="on_due_renamed")
+    assert task_queue() == [[future, "tasks", 240]]
+    names = "select distinct trigger_name from public.time_trigger_tasks where root_entity_name = 'tasks'"
+    assert queue_rows(names) == [["on_due_renamed"]]
+    assert task_queue("fired") == []
+
+
+def test_several_triggers_on_one_field(client, clean_tasks, on_due):
+    task = insert(client, SCHEMA, "tasks", due=instant(300))
+    sub_task = insert(client, SCHEMA, "sub_tasks", due=instant(400))
+    columns = ("schema_id", "trigger_entity_id", "time", "procedure")
+    ((*values,),) = rows(client, f"select {', '.join(columns)} from public.triggers where id = {on_due}")
+    fields = dict(zip(columns, values))
+    second = insert(
+        client, "public", "triggers", name="on_due_later", on_time_fields=["due"], on_time_offset_value=30, **fields
+    )
+    try:
+        assert sorted(task_queue()) == [
+            [task, "tasks", 240],
+            [task, "tasks", 270],
+            [sub_task, "sub_tasks", 340],
+            [sub_task, "sub_tasks", 370],
+        ]
+        change_trigger(client, on_due, on_time_offset_value=2)
+        assert sorted(task_queue())[:2] == [[task, "tasks", 180], [task, "tasks", 270]]
+    finally:
+        transaction(client, {"type": "delete", "entity": {"schema": "public", "name": "triggers"}, "id": second})
+    assert sorted(task_queue()) == [[task, "tasks", 180], [sub_task, "sub_tasks", 280]]
+
+
+def test_changing_a_trigger_does_not_sync_other_tables(client, clean_tasks, on_due):
+    id = insert(client, SCHEMA, "events", start_at=instant(300))
+    query = f"select field_name from public.time_trigger_tasks where event_entity_name = 'events' and row_id = {id}"
+    assert queue_rows(query) == [["start_at"]]
+    with psycopg.connect(DATABASE_URL) as conn:
+        conn.execute(f"delete from public.time_trigger_tasks where event_entity_name = 'events' and row_id = {id}")
+
+    change_trigger(client, on_due, on_time_offset_value=2)
+    assert queue_rows(query) == []
+    transaction(client, {"type": "delete", "entity": {"schema": SCHEMA, "name": "events"}, "id": id})
+
+
+def test_truncate_clears_the_queue(client, clean_tasks):
+    insert(client, SCHEMA, "tasks", due=instant(300))
+    insert(client, SCHEMA, "sub_tasks", due=instant(-300))
+    wait_for(lambda: len(task_queue("fired")) == 1)
+    assert len(task_queue()) == 1
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        conn.execute(f"truncate {SCHEMA}.tasks")
+    assert task_queue() == []
+    assert task_queue("fired") == []
+
+
+def test_time_fields_of_system_entities_are_refused(client):
+    ((schema_id,),) = rows(client, f"select id from public.schemas where name = '{SCHEMA}'")
+    ((entity_id,),) = rows(
+        client, "select id from public.entities where name = 'action_schedules' and schema_id=>name = 'public'"
+    )
+    fields = {
+        "schema_id": schema_id,
+        "trigger_entity_id": entity_id,
+        "name": "on_schedule",
+        "time": "AFTER",
+        "on_time_fields": ["run_at"],
+        "procedure": "export default async function handler(event) {}",
+    }
+    op = {"type": "insert", "entity": {"schema": "public", "name": "triggers"}, "fields": fields}
+    resp = client.post("/transaction/", json={"operations": [op]})
+    assert resp.status_code != 200
+    assert "not supported for system entities" in resp.text
+
+    # It can still be saved as broken, and does nothing then.
+    trigger = insert(client, "public", "triggers", allow_broken=True, **fields)
+    try:
+        schedule = insert(
+            client,
+            "public",
+            "action_schedules",
+            schema_id=schema_id,
+            name="never",
+            action_name="mute",
+            schedule_type="ONCE",
+            run_at=instant(6000),
+        )
+        assert queue_rows("select id from public.time_trigger_tasks where root_entity_schema = 'public'") == []
+        transaction(client, {"type": "delete", "entity": {"schema": "public", "name": "action_schedules"}, "id": schedule})
+    finally:
+        transaction(client, {"type": "delete", "entity": {"schema": "public", "name": "triggers"}, "id": trigger})
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
 def test_conflicts_do_not_repeat_unsafe_requests(client, receiver, method):
     url, requests = receiver
-    for (id,) in rows(client, f"select id from {SCHEMA}.counter"):
-        transaction(client, {"type": "delete", "entity": {"schema": SCHEMA, "name": "counter"}, "id": id})
-    insert(client, SCHEMA, "counter", value=0)
+    reset_counter(client)
 
     path = f"/conflict-{method}"
     count = 4
@@ -337,6 +512,205 @@ def test_conflicts_do_not_repeat_unsafe_requests(client, receiver, method):
     else:
         assert 503 in codes
         assert sent == count
+
+
+def reset_counter(client):
+    for (id,) in rows(client, f"select id from {SCHEMA}.counter"):
+        transaction(client, {"type": "delete", "entity": {"schema": SCHEMA, "name": "counter"}, "id": id})
+    return insert(client, SCHEMA, "counter", value=0)
+
+
+@pytest.mark.parametrize("method, retries, sent", [("POST", None, 1), ("PUT", None, 1), ("POST", 1, 2), ("GET", None, 3)])
+def test_unsafe_requests_are_retried_only_on_demand(client, receiver, method, retries, sent):
+    url, requests = receiver
+    path = f"/fail-{method}-{retries}"
+    args = {"url": url + path, "method": method}
+    if retries is not None:
+        args["retries"] = retries
+    assert check(run_action(client, "request", **args))["result"]["status"] == 500
+    assert len([r for r in requests if r[1] == path]) == sent
+
+
+def test_huge_responses_are_rejected(client, receiver):
+    url, requests = receiver
+    resp = run_action(client, "request", url=f"{url}/huge")
+    assert resp.status_code == 500
+    assert "too large" in resp.text
+    assert len([r for r in requests if r[1] == "/huge"]) == 1
+
+
+@pytest.mark.parametrize("path", ["/huge-outbox", "/nul"])
+def test_outbox_does_not_resend_because_of_the_response(client, receiver, path):
+    url, requests = receiver
+    check(run_action(client, "enqueue", url=url + path, body="x"))
+    query = f"select last_status_code, attempts from public.outbox_messages where url = '{url}{path}' and completed_at is not null"
+    wait_for(lambda: queue_rows(query))
+    assert queue_rows(query) == [[200, 1]]
+    assert len([r for r in requests if r[1] == path]) == 1
+
+
+def callback_result(url):
+    query = f"select callback_error from public.outbox_messages where url = '{url}' and callback_completed_at is not null"
+    wait_for(lambda: queue_rows(query))
+    return queue_rows(query)[0][0]
+
+
+@pytest.mark.parametrize("callback", ["insert_and_fail", "insert_and_abort"])
+def test_failed_callbacks_are_rolled_back(client, receiver, callback):
+    url = f"{receiver[0]}/{callback}"
+    reset_counter(client)
+    check(run_action(client, "enqueue_with_callback", url=url, callback=callback))
+    assert callback_result(url)
+    assert rows(client, f"select count(1) as c from {SCHEMA}.log where field = 'partial'") == [["0"]]
+
+
+@pytest.mark.skipif(not SLOW_PORT, reason="Needs callbackMaxRunTime from dev/config.worker-test.json")
+@pytest.mark.parametrize("callback", ["hang_in_loop", "hang_at_once", "hang_after_error"])
+def test_hanging_callbacks_are_cancelled(client, receiver, callback):
+    url, requests = receiver
+    check(run_action(client, "enqueue_with_callback", url=f"{url}/{callback}", callback=callback))
+    assert "Cancelled after 00:00:03" in callback_result(f"{url}/{callback}")
+    assert rows(client, f"select count(1) as c from {SCHEMA}.log where field = 'partial'") == [["0"]]
+
+    # The queue goes on, and the request is not sent again.
+    check(run_action(client, "enqueue", url=f"{url}/after-{callback}", body="x"))
+    wait_for(lambda: any(r[1] == f"/after-{callback}" for r in requests))
+    assert len([r for r in requests if r[1] == f"/{callback}"]) == 1
+    # Runtimes are reused, so make sure that none of them is stuck or interrupted.
+    for _ in range(20):
+        check(run_action(client, "mute"))
+
+
+def test_callbacks_are_retried_after_conflicts(client, receiver):
+    url, requests = receiver
+    id = reset_counter(client)
+    gate = "/callback-gate"
+    args = {"gate": url + gate, "marker": "callback"}
+    check(run_action(client, "enqueue_with_callback", url=f"{url}/retry", callback="conflicting_increment", args=args))
+    wait_for(lambda: any(r[1] == gate for r in requests))
+    update(client, "counter", id, value=10)
+    assert callback_result(f"{url}/retry") is None
+    assert rows(client, f"select value from {SCHEMA}.counter") == [[11]]
+
+
+def test_retried_requests_log_events_once(client, receiver):
+    url, requests = receiver
+    id = reset_counter(client)
+    gate = "/event-gate"
+    # Events outlive the test schema.
+    marker = str(uuid.uuid4())
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(run_action, client, "conflicting_increment", gate=url + gate, marker=marker)
+        wait_for(lambda: any(r[1] == gate for r in requests))
+        update(client, "counter", id, value=10)
+        check(future.result())
+    assert len([r for r in requests if r[1] == gate]) == 2
+
+    query = f"select id from public.events where type = 'writeEvent' and request::text like '%{marker}%'"
+    wait_for(lambda: queue_rows(query))
+    time.sleep(1)
+    assert len(queue_rows(query)) == 1
+
+
+def test_invalid_events_do_not_drop_others(client):
+    marker = str(uuid.uuid4())
+    # PostgreSQL can't store NUL characters in jsonb, so the event about the failure itself is lost.
+    assert run_action(client, "write_event_and_fail", marker=marker, payload="\0").status_code == 500
+    query = f"select id from public.events where type = 'writeEvent' and request::text like '%{marker}%'"
+    wait_for(lambda: queue_rows(query))
+
+
+def test_events_with_huge_requests_are_logged(client):
+    assert run_action(client, "fail", payload='"' * 50000).status_code == 500
+    query = "select request->>'truncated', length(request->>'value') from public.events where type = 'runAction' and request->>'truncated' is not null"
+    wait_for(lambda: queue_rows(query))
+    assert ["true", 16384] in queue_rows(query)
+
+
+def test_time_triggers_stop_after_max_attempts(client):
+    id = insert(client, SCHEMA, "failing", start_at=instant(-5))
+    query = f"select attempts, last_error from public.time_trigger_tasks where root_entity_name = 'failing' and row_id = {id}"
+    wait_for(lambda: queue_rows(query)[0][1])
+
+    def make_due(extra=""):
+        queue_execute(
+            f"update public.time_trigger_tasks set due_at = now() - interval '1 minute' {extra}"
+            f" where root_entity_name = 'failing' and row_id = {id}"
+        )
+
+    make_due(", attempts = 99")
+    wait_for(lambda: queue_rows(query)[0][0] == 100)
+    time.sleep(1)
+    make_due()
+    time.sleep(6)
+    ((attempts, error),) = queue_rows(query)
+    assert attempts == 100
+    assert "Expected failure" in error
+
+    # A new time starts from the beginning.
+    update(client, "failing", id, start_at=instant(-3))
+    wait_for(lambda: queue_rows(query)[0][0] == 1)
+    transaction(client, {"type": "delete", "entity": {"schema": SCHEMA, "name": "failing"}, "id": id})
+    assert queue_rows(query) == []
+
+
+def test_schedules_stop_after_max_attempts(client):
+    ((schema_id,),) = rows(client, f"select id from public.schemas where name = '{SCHEMA}'")
+
+    def schedule(name, **fields):
+        return insert(client, "public", "action_schedules", schema_id=schema_id, name=name, **fields)
+
+    def state(id):
+        query = f"select is_enabled, last_run_at is not null, attempts, last_error from public.action_schedules where id = {id}"
+        return queue_rows(query)[0]
+
+    once = schedule("once", action_name="fail", schedule_type="ONCE", run_at=instant(-5), attempts=99)
+    daily = schedule("daily", action_name="fail", schedule_type="DAILY", hour=0, minute=0, attempts=99)
+    wait_for(lambda: state(once)[0] is False)
+    wait_for(lambda: state(daily)[1])
+    assert state(once)[1:3] == [False, 0]
+    assert "Expected failure" in state(once)[3]
+    assert state(daily)[:3] == [True, True, 0]
+    assert "Expected failure" in state(daily)[3]
+
+    # The next day it runs again.
+    queue_execute(f"update public.action_schedules set last_run_at = last_run_at - interval '1 day' where id = {daily}")
+    wait_for(lambda: state(daily)[2] == 1)
+    # An enabled one-time schedule runs again too.
+    transaction(
+        client,
+        {"type": "update", "entity": {"schema": "public", "name": "action_schedules"}, "id": once, "fields": {"is_enabled": True}},
+    )
+    wait_for(lambda: state(once)[2] == 1)
+
+    warning = schedule("warning", action_name="finish_with_warning", schedule_type="ONCE", run_at=instant(-5))
+    wait_for(lambda: state(warning)[1])
+    events = "select id from public.events where type = 'runAction' and response::text like '%Expected warning%'"
+    assert len(queue_rows(events)) >= 1
+
+    for id in (once, daily, warning):
+        transaction(client, {"type": "delete", "entity": {"schema": "public", "name": "action_schedules"}, "id": id})
+
+
+@pytest.mark.skipif(not SLOW_PORT, reason="Needs the instances from dev/config.worker-test.json")
+def test_slow_and_foreign_instances(client, receiver):
+    url, requests = receiver
+    # Connections are accepted by the kernel and never answered.
+    with socket.create_server(("127.0.0.1", SLOW_PORT)) as slow, socket.create_server(("127.0.0.1", FOREIGN_PORT)) as foreign:
+        # The delay after a failed connection grows up to a minute.
+        slow.settimeout(70)
+        # One from each worker.
+        connections = [slow.accept()[0], slow.accept()[0]]
+        try:
+            check(run_action(client, "enqueue", url=f"{url}/not-stalled", body="x"))
+            wait_for(lambda: any(r[1] == "/not-stalled" for r in requests), timeout=7)
+        finally:
+            for connection in connections:
+                connection.close()
+
+        foreign.settimeout(0.1)
+        with pytest.raises(TimeoutError):
+            foreign.accept()
 
 
 def test_superuser_reads_do_not_lift_other_restrictions(client):

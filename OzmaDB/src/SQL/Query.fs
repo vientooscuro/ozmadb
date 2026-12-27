@@ -62,13 +62,7 @@ let private parseTypeUncached typeStr =
 let private parsedTypes = ConcurrentDictionary<string, SimpleValueType>()
 
 let private parseType (typeStr: string) : SimpleValueType =
-    match parsedTypes.TryGetValue typeStr with
-    | (true, typ) -> typ
-    | (false, _) ->
-        // Not using GetOrAdd because the factory may raise, and we don't want to cache failures.
-        let typ = parseTypeUncached typeStr
-        parsedTypes.[typeStr] <- typ
-        typ
+    parsedTypes.GetOrAdd(typeStr, parseTypeUncached)
 
 let private convertInt: obj -> int option =
     function

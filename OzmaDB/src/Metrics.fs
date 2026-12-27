@@ -36,7 +36,7 @@ let private stageDuration =
 let private sqlDuration =
     Metrics.CreateHistogram(
         "ozmadb_sql_duration_seconds",
-        "Time spent executing a single SQL statement, including the round trip to PostgreSQL.",
+        "Time spent on a single SQL statement, including the round trip to PostgreSQL and reading and processing the results.",
         HistogramConfiguration(LabelNames = [| "kind" |], Buckets = durationBuckets)
     )
 
@@ -97,7 +97,8 @@ let measureStageTask (stage: string) (f: unit -> Task<'a>) : Task<'a> =
             observe stageDuration stage start
     }
 
-/// Measure a single SQL statement. `kind` distinguishes reads from writes and DDL.
+/// Measure a single SQL statement together with processing its results. `kind` is how it was executed:
+/// `nonquery` returns no rows, `row` reads a single one and `query` streams them.
 let measureSqlTask (kind: string) (f: unit -> Task<'a>) : Task<'a> =
     task {
         let start = Stopwatch.GetTimestamp()

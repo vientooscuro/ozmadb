@@ -9,6 +9,7 @@ open OzmaDB.OzmaUtils
 open OzmaDBSchema.System
 open OzmaDB.Operations.Update
 open OzmaDB.OzmaQL.AST
+open OzmaDB.Layout.Types
 open OzmaDB.Triggers.Source
 open OzmaDB.Triggers.Types
 open OzmaDB.Triggers.Run
@@ -84,42 +85,23 @@ let updateTriggers
     (triggers: SourceTriggers)
     (cancellationToken: CancellationToken)
     : Task<UpdateResult> =
-    task {
-        let! result =
-            genericSystemUpdate db cancellationToken
-            <| fun () ->
-                task {
-                    let currentSchemas = db.GetTriggersObjects()
+    genericSystemUpdate db cancellationToken
+    <| fun () ->
+        task {
+            let currentSchemas = db.GetTriggersObjects()
 
-                    let! allSchemas = currentSchemas.AsTracking().ToListAsync(cancellationToken)
-                    // We don't touch in any way schemas not in layout.
-                    let schemasMap =
-                        allSchemas
-                        |> Seq.map (fun schema -> (OzmaQLName schema.Name, schema))
-                        |> Seq.filter (fun (name, schema) -> Map.containsKey name triggers.Schemas)
-                        |> Map.ofSeq
+            let! allSchemas = currentSchemas.AsTracking().ToListAsync(cancellationToken)
+            // We don't touch in any way schemas not in layout.
+            let schemasMap =
+                allSchemas
+                |> Seq.map (fun schema -> (OzmaQLName schema.Name, schema))
+                |> Seq.filter (fun (name, schema) -> Map.containsKey name triggers.Schemas)
+                |> Map.ofSeq
 
-                    let updater = TriggersUpdater(db, allSchemas)
-                    ignore <| updater.UpdateSchemas triggers.Schemas schemasMap
-                    return updater
-                }
-
-        // Remove tasks for triggers that no longer exist.
-        // All four names are non-null. Comparing pairs avoids a correlated delete
-        // that PGRust cannot execute during a cold rebuild.
-        let cleanupSql =
-            """
-delete from public.time_trigger_tasks ttt
-where (ttt.trigger_schema, ttt.trigger_name) not in (
-    select s.name, t.name
-    from public.triggers t
-    join public.schemas s on t.schema_id = s.id
-)
-"""
-
-        let! _ = db.Database.ExecuteSqlRawAsync(cleanupSql, Seq.empty<obj>, cancellationToken)
-        return result
-    }
+            let updater = TriggersUpdater(db, allSchemas)
+            ignore <| updater.UpdateSchemas triggers.Schemas schemasMap
+            return updater
+        }
 
 let private findBrokenTriggersEntity
     (schemaName: SchemaName)
@@ -179,3 +161,45 @@ let private checkTriggerName (ref: TriggerRef) : Expr<Trigger -> bool> =
 let markBrokenTriggers (db: SystemContext) (triggers: PreparedTriggers) (cancellationToken: CancellationToken) : Task =
     let checks = findBrokenTriggers triggers |> Seq.map checkTriggerName
     genericMarkBroken db.Triggers checks cancellationToken
+
+/// Sets `allow_broken` for triggers with time fields on system entities, which older versions accepted.
+/// Returns all such triggers, including those that are allowed to be broken already.
+let markUnsupportedTimeTriggers
+    (db: SystemContext)
+    (isSystemSchema: SchemaName -> bool)
+    (layout: Layout)
+    (triggers: SourceTriggers)
+    (cancellationToken: CancellationToken)
+    : Task<TriggerRef[]> =
+    task {
+        let unsupported =
+            seq {
+                for KeyValue(schemaName, db) in triggers.Schemas do
+                    for KeyValue(entitySchemaName, schema) in db.Schemas do
+                        for KeyValue(entityName, entityTriggers) in schema.Entities do
+                            let entityRef =
+                                { Schema = entitySchemaName
+                                  Name = entityName }
+
+                            match layout.FindEntity entityRef with
+                            | Some entity when isSystemSchema entity.Root.Schema ->
+                                for KeyValue(triggerName, trigger) in entityTriggers.Triggers do
+                                    if not (Array.isEmpty trigger.OnTimeFields) then
+                                        let ref: TriggerRef =
+                                            { Schema = schemaName
+                                              Entity = entityRef
+                                              Name = triggerName }
+
+                                        yield (ref, trigger)
+                            | _ -> ()
+            }
+            |> Seq.toArray
+
+        let checks =
+            unsupported
+            |> Seq.filter (fun (ref, trigger) -> not (trigger.AllowBroken || isSystemSchema ref.Schema))
+            |> Seq.map (fst >> checkTriggerName)
+
+        do! genericMarkBroken db.Triggers checks cancellationToken
+        return Array.map fst unsupported
+    }

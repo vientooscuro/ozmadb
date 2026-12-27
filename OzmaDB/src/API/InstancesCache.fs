@@ -2,7 +2,6 @@ module OzmaDB.API.InstancesCache
 
 open System
 open System.Threading.Tasks
-open System.Collections.Concurrent
 open Microsoft.Extensions.Logging
 open FluidCaching
 
@@ -16,13 +15,15 @@ type InstancesCacheParams =
     { LoggerFactory: ILoggerFactory
       Preload: Preload
       AllowAutoMark: bool
+      MainFieldSearchIndexes: bool
+      VersionCheckInterval: TimeSpan
       EventLogger: EventLogger
       JSHostSettings: JSHostSettings }
 
 type InstancesCacheStore(cacheParams: InstancesCacheParams) =
     let hashedPreload = HashedPreload cacheParams.Preload
     // Live sockets can outlast eviction of a compiled context.
-    let feeds = ConcurrentDictionary<string, Realtime.Feed>()
+    let feeds = Realtime.FeedRegistry()
 
     // FIXME: random values
     let instancesMemCache =
@@ -40,13 +41,14 @@ type InstancesCacheStore(cacheParams: InstancesCacheParams) =
         let cacheParams =
             { ConnectionString = connectionString
               AllowAutoMark = cacheParams.AllowAutoMark
+              MainFieldSearchIndexes = cacheParams.MainFieldSearchIndexes
+              VersionCheckInterval = cacheParams.VersionCheckInterval
               LoggerFactory = cacheParams.LoggerFactory
               Preload = hashedPreload
               EventLogger = cacheParams.EventLogger
               JSHostSettings = cacheParams.JSHostSettings }
 
-        let feed = feeds.GetOrAdd(connectionString, (fun _ -> Realtime.Feed()))
-        Task.FromResult <| ContextCacheStore(cacheParams, feed)
+        Task.FromResult <| ContextCacheStore(cacheParams, feeds.Get connectionString)
 
     let instanceCreator = ItemCreator createInstance
 

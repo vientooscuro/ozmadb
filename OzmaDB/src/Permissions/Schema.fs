@@ -10,10 +10,26 @@ open Microsoft.EntityFrameworkCore
 open OzmaDB.OzmaUtils
 open OzmaDB.Permissions.Source
 open OzmaDB.OzmaQL.AST
+open OzmaDB.Triggers.Types
 open OzmaDBSchema.System
 
 type SchemaRolesException(message: string) =
     inherit Exception(message)
+
+let actionRefOf (action: Action) : ResolvedEntityRef =
+    { Schema = OzmaQLName action.Schema.Name
+      Name = OzmaQLName action.Name }
+
+let triggerRefOf (trigger: Trigger) : TriggerRef =
+    { Schema = OzmaQLName trigger.Schema.Name
+      Entity =
+        { Schema = OzmaQLName trigger.TriggerEntity.Schema.Name
+          Name = OzmaQLName trigger.TriggerEntity.Name }
+      Name = OzmaQLName trigger.Name }
+
+let deniedUserViewRefOf (denied: RoleDeniedUserView) : ResolvedUserViewRef =
+    { Schema = OzmaQLName denied.UserViewSchema.Name
+      Name = OzmaQLName denied.UserViewName }
 
 let private makeSourceAllowedField (field: RoleColumnField) : SourceAllowedField =
     { Insert = field.Insert
@@ -49,40 +65,15 @@ let private makeSourceAllowedDatabase (role: Role) : SourceAllowedDatabase =
     { Schemas = schemas }
 
 let private makeSourceRole (role: Role) : SourceRole =
-    let privilegedActions =
-        seq {
-            if role.AllowAllActions then
-                yield SPAAll
+    let privilegedActions: SourcePrivileges<ResolvedEntityRef> =
+        { All = role.AllowAllActions
+          Schemas = role.AllowAllActionsForSchemas |> Seq.map OzmaQLName |> Set.ofSeq
+          Refs = role.AllowedActions |> Seq.map (fun a -> actionRefOf a.Action) |> Set.ofSeq }
 
-            for schemaName in role.AllowAllActionsForSchemas do
-                yield SPASchema(OzmaQLName schemaName)
-
-            for a in role.AllowedActions |> Seq.ofObj do
-                yield
-                    SPAAction
-                        { Schema = OzmaQLName a.Action.Schema.Name
-                          Name = OzmaQLName a.Action.Name }
-        }
-        |> Set.ofSeq
-
-    let privilegedTriggers =
-        seq {
-            if role.AllowAllTriggers then
-                yield SPTAll
-
-            for schemaName in role.AllowAllTriggersForSchemas do
-                yield SPTSchema(OzmaQLName schemaName)
-
-            for t in role.AllowedTriggers |> Seq.ofObj do
-                yield
-                    SPTTrigger
-                        { Schema = OzmaQLName t.Trigger.Schema.Name
-                          Entity =
-                            { Schema = OzmaQLName t.Trigger.TriggerEntity.Schema.Name
-                              Name = OzmaQLName t.Trigger.TriggerEntity.Name }
-                          Name = OzmaQLName t.Trigger.Name }
-        }
-        |> Set.ofSeq
+    let privilegedTriggers: SourcePrivileges<TriggerRef> =
+        { All = role.AllowAllTriggers
+          Schemas = role.AllowAllTriggersForSchemas |> Seq.map OzmaQLName |> Set.ofSeq
+          Refs = role.AllowedTriggers |> Seq.map (fun t -> triggerRefOf t.Trigger) |> Set.ofSeq }
 
     { Parents =
         role.Parents
@@ -96,12 +87,7 @@ let private makeSourceRole (role: Role) : SourceRole =
       AllowAllInsert = role.AllowAllInsert
       AllowAllUpdate = role.AllowAllUpdate
       AllowAllDelete = role.AllowAllDelete
-      DeniedUserViews =
-        role.DeniedUserViews
-        |> Seq.map (fun d ->
-            { Schema = OzmaQLName d.UserView.Schema.Name
-              Name = OzmaQLName d.UserView.Name })
-        |> Set.ofSeq
+      DeniedUserViews = role.DeniedUserViews |> Seq.map deniedUserViewRefOf |> Set.ofSeq
       PrivilegedActions = privilegedActions
       PrivilegedTriggers = privilegedTriggers }
 
