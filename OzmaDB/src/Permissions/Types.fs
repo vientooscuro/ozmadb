@@ -5,6 +5,7 @@ open OzmaDB.OzmaUtils
 open OzmaDB.OzmaQL.AST
 open OzmaDB.OzmaQL.Optimize
 open OzmaDB.Objects.Types
+open OzmaDB.Triggers.Types
 
 module SQL = OzmaDB.SQL.AST
 
@@ -125,8 +126,13 @@ type ResolvedRole =
       Permissions: AllowedDatabase
       Flattened: FlatRole
       DeniedUserViews: Set<ResolvedUserViewRef>
-      PrivilegedActions: Set<Source.SourcePrivilegedActionRef>
-      PrivilegedTriggers: Set<Source.SourcePrivilegedTriggerRef> }
+      PrivilegedActions: Source.SourcePrivileges<ResolvedEntityRef>
+      PrivilegedTriggers: Source.SourcePrivileges<TriggerRef> }
+
+let isPrivileged (schema: SchemaName) (ref: 'ref) (privileges: Source.SourcePrivileges<'ref>) : bool =
+    privileges.All
+    || Set.contains schema privileges.Schemas
+    || Set.contains ref privileges.Refs
 
 let emptyFlatRole = { Entities = Map.empty }
 
@@ -135,8 +141,8 @@ let emptyResolvedRole =
       Permissions = emptyAllowedDatabase
       Flattened = emptyFlatRole
       DeniedUserViews = Set.empty
-      PrivilegedActions = Set.empty
-      PrivilegedTriggers = Set.empty }
+      PrivilegedActions = Source.SourcePrivileges.DefaultValue
+      PrivilegedTriggers = Source.SourcePrivileges.DefaultValue }
 
 [<NoEquality; NoComparison>]
 type PermissionsSchema =

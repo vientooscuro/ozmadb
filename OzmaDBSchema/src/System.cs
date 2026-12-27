@@ -104,7 +104,7 @@ namespace OzmaDBSchema.System
         public DbSet<RoleColumnField> RoleColumnFields { get; set; } = null!;
 
         [Entity("id", SaveRestoreKey = "entry", InsertedInternally = true, UpdatedInternally = true, DeletedInternally = true, TriggersMigration = true)]
-        [UniqueConstraint("entry", new[] { "role_id", "user_view_id" }, IsAlternateKey = true)]
+        [UniqueConstraint("entry", new[] { "role_id", "user_view_schema_id", "user_view_name" }, IsAlternateKey = true)]
         public DbSet<RoleDeniedUserView> RoleDeniedUserViews { get; set; } = null!;
 
         [Entity("id", SaveRestoreKey = "entry", InsertedInternally = true, UpdatedInternally = true, DeletedInternally = true, TriggersMigration = true)]
@@ -284,12 +284,10 @@ namespace OzmaDBSchema.System
                 .Include(sch => sch.Roles!).ThenInclude(role => role.Parents!).ThenInclude(roleParent => roleParent.Parent!).ThenInclude(role => role.Schema)
                 .Include(sch => sch.Roles!).ThenInclude(role => role.Entities!).ThenInclude(roleEnt => roleEnt.Entity!).ThenInclude(ent => ent.Schema)
                 .Include(sch => sch.Roles!).ThenInclude(role => role.Entities!).ThenInclude(roleEnt => roleEnt.ColumnFields)
-                .Include(sch => sch.Roles!).ThenInclude(role => role.DeniedUserViews!).ThenInclude(d => d.UserView!).ThenInclude(uv => uv.Schema)
+                .Include(sch => sch.Roles!).ThenInclude(role => role.DeniedUserViews!).ThenInclude(d => d.UserViewSchema)
                 .Include(sch => sch.Roles!).ThenInclude(role => role.AllowedActions!).ThenInclude(a => a.Action!).ThenInclude(act => act.Schema)
                 .Include(sch => sch.Roles!).ThenInclude(role => role.AllowedTriggers!).ThenInclude(t => t.Trigger!).ThenInclude(trg => trg.Schema)
-                .Include(sch => sch.Roles!).ThenInclude(role => role.AllowedTriggers!).ThenInclude(t => t.Trigger!).ThenInclude(trg => trg.TriggerEntity!).ThenInclude(ent => ent.Schema)
-                .Include(sch => sch.Actions)
-                .Include(sch => sch.Triggers!).ThenInclude(trg => trg.TriggerEntity!).ThenInclude(ent => ent.Schema);
+                .Include(sch => sch.Roles!).ThenInclude(role => role.AllowedTriggers!).ThenInclude(t => t.Trigger!).ThenInclude(trg => trg.TriggerEntity!).ThenInclude(ent => ent.Schema);
         }
 
         public IQueryable<Schema> GetAttributesObjects()
@@ -792,6 +790,9 @@ namespace OzmaDBSchema.System
         public string? Check { get; set; }
     }
 
+    // Hides named user views from a role. This is not a data access control: the role can still run
+    // the same query as an anonymous view, as long as its entity permissions allow that.
+    // The view is stored by name, because generated views are recreated with new ids.
     public class RoleDeniedUserView
     {
         public int Id { get; set; }
@@ -800,9 +801,13 @@ namespace OzmaDBSchema.System
         public int RoleId { get; set; }
         public Role? Role { get; set; }
 
-        [ColumnField("reference(public.user_views) on delete cascade")]
-        public int UserViewId { get; set; }
-        public UserView? UserView { get; set; }
+        [ColumnField("reference(public.schemas) on delete cascade")]
+        public int UserViewSchemaId { get; set; }
+        public Schema? UserViewSchema { get; set; }
+
+        [ColumnField("string")]
+        [Required]
+        public string UserViewName { get; set; } = null!;
     }
 
     public class RoleAllowedAction

@@ -30,6 +30,8 @@ OzmaDB uses several system tables stored in the public schema to describe the cu
 - **roles**: Contains a list of roles restricting access to the database.
 - **role_entities**: Contains restrictions set for given roles and entities.
 - **role_column_fields**: Contains restrictions for given roles and entity fields.
+- **role_denied_user_views**: Hides named user views from roles. This is not a data access control: a role can still run the same query as an anonymous view if its entity permissions allow that. Protect rows with `role_entities`.
+- **role_allowed_actions**, **role_allowed_triggers**: Actions and triggers that run with superuser privileges when a given role calls them.
 - **users**: Contains a list of users allowed to access the database.
 - **events**: Contains the event log in the database.
 
