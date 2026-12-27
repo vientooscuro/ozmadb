@@ -2059,14 +2059,7 @@ type private QueryCompiler
 
                 let compWindow: SQL.WindowClause =
                     { PartitionBy = Array.map traverse window.PartitionBy
-                      OrderBy =
-                        Array.map
-                            (fun (ord: WindowOrderColumn<EntityRef, LinkedBoundFieldRef>) ->
-                                { Expr = traverse ord.Expr
-                                  Order = Option.map compileOrder ord.Order
-                                  Nulls = Option.map compileNullsOrder ord.Nulls }
-                                : SQL.WindowOrderColumn)
-                            window.OrderBy }
+                      OrderBy = Array.map compileOrder' window.OrderBy }
 
                 SQL.VEWindowFunc(sqlName, compArgs, compWindow)
             | FEAggFunc(name, args, filter) ->
@@ -2076,30 +2069,15 @@ type private QueryCompiler
             | FEInheritedFrom(c, subEntityRef) -> compileTypeCheck true c subEntityRef
             | FEOfType(c, subEntityRef) -> compileTypeCheck false c subEntityRef
 
+        and compileOrder' (ord: ResolvedOrderColumn) : SQL.OrderColumn =
+            { Expr = traverse ord.Expr
+              Order = Option.map compileOrder ord.Order
+              Nulls = Option.map compileNullsOrder ord.Nulls }
+
         and compileAggExpr: ResolvedAggExpr -> SQL.AggExpr =
             function
-            | AEAll(exprs, orderBy) ->
-                let compiledOrderBy =
-                    Array.map
-                        (fun (ord: WindowOrderColumn<EntityRef, LinkedBoundFieldRef>) ->
-                            { Expr = traverse ord.Expr
-                              Order = Option.map compileOrder ord.Order
-                              Nulls = Option.map compileNullsOrder ord.Nulls }
-                            : SQL.WindowOrderColumn)
-                        orderBy
-
-                SQL.AEAll(Array.map traverse exprs, compiledOrderBy)
-            | AEDistinct(expr, orderBy) ->
-                let compiledOrderBy =
-                    Array.map
-                        (fun (ord: WindowOrderColumn<EntityRef, LinkedBoundFieldRef>) ->
-                            { Expr = traverse ord.Expr
-                              Order = Option.map compileOrder ord.Order
-                              Nulls = Option.map compileNullsOrder ord.Nulls }
-                            : SQL.WindowOrderColumn)
-                        orderBy
-
-                SQL.AEDistinct(traverse expr, compiledOrderBy)
+            | AEAll(exprs, orderBy) -> SQL.AEAll(Array.map traverse exprs, Array.map compileOrder' orderBy)
+            | AEDistinct(expr, orderBy) -> SQL.AEDistinct(traverse expr, Array.map compileOrder' orderBy)
             | AEStar -> SQL.AEStar
 
         let ret = traverse expr

@@ -393,14 +393,8 @@ type private Typechecker(layout: ILayoutBits, pgFunctions: Map<SQL.SQLName, SQL.
             let argTypes = Seq.map typecheckFieldExpr args
             checkFunc pgFunctions name argTypes
         | FEWindowFunc(name, args, window) ->
-            Array.iter (typecheckFieldExpr >> ignore) args
-            Array.iter (typecheckFieldExpr >> ignore) window.PartitionBy
-
-            Array.iter
-                (fun (ord: WindowOrderColumn<EntityRef, LinkedBoundFieldRef>) -> typecheckFieldExpr ord.Expr |> ignore)
-                window.OrderBy
-
-            let argTypes = Seq.map typecheckFieldExpr args
+            iterWindowClause (typecheckFieldExpr >> ignore) window
+            let argTypes = Array.map typecheckFieldExpr args
             checkWindowFunc name argTypes
         | FEAggFunc(name, args, filter) -> raisef ViewTypecheckException "Not implemented"
         | FESubquery query -> raisef ViewTypecheckException "Not implemented"

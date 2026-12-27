@@ -2986,24 +2986,8 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                                 HasAggregates = true } }
 
                 let newArgs = Array.map (traverse outerTypeCtxs >> snd) args
-                let newPartitionBy = Array.map (traverse outerTypeCtxs >> snd) window.PartitionBy
-
-                let newOrderBy =
-                    Array.map
-                        (fun (ord: WindowOrderColumn<EntityRef, LinkedFieldRef>) ->
-                            { Expr = traverse outerTypeCtxs ord.Expr |> snd
-                              Order = ord.Order
-                              Nulls = ord.Nulls }
-                            : WindowOrderColumn<EntityRef, LinkedBoundFieldRef>)
-                        window.OrderBy
-
-                (emptyCondTypeContexts,
-                 FEWindowFunc(
-                     name,
-                     newArgs,
-                     { PartitionBy = newPartitionBy
-                       OrderBy = newOrderBy }
-                 ))
+                let newWindow = mapWindowClause (traverse outerTypeCtxs >> snd) window
+                (emptyCondTypeContexts, FEWindowFunc(name, newArgs, newWindow))
             | FEAggFunc(name, args, filter) ->
                 exprInfo <-
                     { exprInfo with
