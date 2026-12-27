@@ -247,7 +247,8 @@ type OutboxWorker
                           Body = claimed.Body
                           TimeoutMs = claimed.TimeoutMs
                           Retries = Some 0
-                          RetryBaseDelayMs = Some claimed.RetryBaseDelayMs }
+                          RetryBaseDelayMs = Some claimed.RetryBaseDelayMs
+                          TruncateBody = true }
 
                     let! sendResult =
                         task {

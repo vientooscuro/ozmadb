@@ -440,6 +440,24 @@ let private setupEventLogger (webAppBuilder: WebApplicationBuilder) =
     ignore
     <| services.AddHostedService(fun sp -> sp.GetRequiredService<EventLogger>())
 
+let private getOutboundHttpPolicy (ozmadbSection: IConfigurationSection) : OutboundHttpPolicy =
+    let section = ozmadbSection.GetSection("JavaScript").GetSection("Http")
+    let defaults = defaultOutboundHttpPolicy
+
+    normalizePolicy
+        { Enabled = section.GetValue("Enabled", defaults.Enabled)
+          AllowedHosts =
+            section.GetSection("AllowedHosts").GetChildren()
+            |> Seq.map (fun c -> c.Value)
+            |> Seq.filter (String.IsNullOrWhiteSpace >> not)
+            |> Seq.toArray
+          DefaultTimeoutMs = section.GetValue("DefaultTimeoutMs", defaults.DefaultTimeoutMs)
+          MaxTimeoutMs = section.GetValue("MaxTimeoutMs", defaults.MaxTimeoutMs)
+          MaxRetries = section.GetValue("MaxRetries", defaults.MaxRetries)
+          RetryBaseDelayMs = section.GetValue("RetryBaseDelayMs", defaults.RetryBaseDelayMs)
+          MaxResponseBytes = section.GetValue("MaxResponseBytes", defaults.MaxResponseBytes)
+          UserAgent = section.GetValue("UserAgent", defaults.UserAgent) }
+
 let private setupInstancesCache (webAppBuilder: WebApplicationBuilder) =
     let configPath = webAppBuilder.Configuration.["ConfigPath"]
     let ozmadbSection = webAppBuilder.Configuration.GetSection("OzmaDB")
@@ -454,32 +472,16 @@ let private setupInstancesCache (webAppBuilder: WebApplicationBuilder) =
 
     let preload = resolvePreload sourcePreload
 
-    let jsHttpSection = ozmadbSection.GetSection("JavaScript").GetSection("Http")
     let jsOutboxSection = ozmadbSection.GetSection("JavaScript").GetSection("Outbox")
     let jsEventsSection = ozmadbSection.GetSection("JavaScript").GetSection("Events")
 
-    let allowedHosts =
-        jsHttpSection.GetSection("AllowedHosts").GetChildren()
-        |> Seq.map (fun c -> c.Value)
-        |> Seq.filter (String.IsNullOrWhiteSpace >> not)
-        |> Seq.toArray
-
-    let jsHttpPolicy =
-        { Enabled = jsHttpSection.GetValue("Enabled", false)
-          AllowedHosts = allowedHosts
-          DefaultTimeoutMs = jsHttpSection.GetValue("DefaultTimeoutMs", 5000)
-          MaxTimeoutMs = jsHttpSection.GetValue("MaxTimeoutMs", 15000)
-          MaxRetries = jsHttpSection.GetValue("MaxRetries", 2)
-          RetryBaseDelayMs = jsHttpSection.GetValue("RetryBaseDelayMs", 200)
-          UserAgent = jsHttpSection.GetValue("UserAgent", "ozmadb/0.0") }
-
     let jsOutboxSettings =
-        { Enabled = jsOutboxSection.GetValue("Enabled", true)
-          DefaultTimeoutMs = jsOutboxSection.GetValue("DefaultTimeoutMs", 5000)
-          MaxTimeoutMs = jsOutboxSection.GetValue("MaxTimeoutMs", 15000)
-          MaxRetries = jsOutboxSection.GetValue("MaxRetries", 5)
-          RetryBaseDelayMs = jsOutboxSection.GetValue("RetryBaseDelayMs", 500)
-          MaxBodyBytes = jsOutboxSection.GetValue("MaxBodyBytes", 256 * 1024) }
+        { Enabled = jsOutboxSection.GetValue("Enabled", defaultJSOutboxSettings.Enabled)
+          DefaultTimeoutMs = jsOutboxSection.GetValue("DefaultTimeoutMs", defaultJSOutboxSettings.DefaultTimeoutMs)
+          MaxTimeoutMs = jsOutboxSection.GetValue("MaxTimeoutMs", defaultJSOutboxSettings.MaxTimeoutMs)
+          MaxRetries = jsOutboxSection.GetValue("MaxRetries", defaultJSOutboxSettings.MaxRetries)
+          RetryBaseDelayMs = jsOutboxSection.GetValue("RetryBaseDelayMs", defaultJSOutboxSettings.RetryBaseDelayMs)
+          MaxBodyBytes = jsOutboxSection.GetValue("MaxBodyBytes", defaultJSOutboxSettings.MaxBodyBytes) }
 
     let jsWriteEventSettings =
         { Enabled = jsEventsSection.GetValue("Enabled", defaultJSWriteEventSettings.Enabled)
@@ -488,7 +490,7 @@ let private setupInstancesCache (webAppBuilder: WebApplicationBuilder) =
           LogDetails = jsEventsSection.GetValue("LogDetails", defaultJSWriteEventSettings.LogDetails) }
 
     let jsHostSettings =
-        { HttpPolicy = jsHttpPolicy
+        { HttpPolicy = getOutboundHttpPolicy ozmadbSection
           Outbox = jsOutboxSettings
           Events = jsWriteEventSettings }
 
@@ -506,24 +508,10 @@ let private setupInstancesCache (webAppBuilder: WebApplicationBuilder) =
 
 let private setupOutboxWorker (webAppBuilder: WebApplicationBuilder) =
     let ozmadbSection = webAppBuilder.Configuration.GetSection("OzmaDB")
-    let jsHttpSection = ozmadbSection.GetSection("JavaScript").GetSection("Http")
     let outboxWorkerSection = ozmadbSection.GetSection("OutboxWorker")
     let services = webAppBuilder.Services
 
-    let allowedHosts =
-        jsHttpSection.GetSection("AllowedHosts").GetChildren()
-        |> Seq.map (fun c -> c.Value)
-        |> Seq.filter (String.IsNullOrWhiteSpace >> not)
-        |> Seq.toArray
-
-    let policy =
-        { Enabled = jsHttpSection.GetValue("Enabled", false)
-          AllowedHosts = allowedHosts
-          DefaultTimeoutMs = jsHttpSection.GetValue("DefaultTimeoutMs", 5000)
-          MaxTimeoutMs = jsHttpSection.GetValue("MaxTimeoutMs", 15000)
-          MaxRetries = jsHttpSection.GetValue("MaxRetries", 2)
-          RetryBaseDelayMs = jsHttpSection.GetValue("RetryBaseDelayMs", 200)
-          UserAgent = jsHttpSection.GetValue("UserAgent", "ozmadb/0.0") }
+    let policy = getOutboundHttpPolicy ozmadbSection
 
     let settings =
         { PollDelayMs = outboxWorkerSection.GetValue("PollDelayMs", defaultOutboxWorkerSettings.PollDelayMs)
