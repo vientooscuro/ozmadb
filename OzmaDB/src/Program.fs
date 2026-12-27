@@ -52,6 +52,7 @@ open OzmaDB.Operations.Preload
 open OzmaDB.API.InstancesCache
 open OzmaDB.API.JavaScript
 open OzmaDB.EventLogger
+open OzmaDB.InstanceWorker
 open OzmaDB.TimeTriggersWorker
 open OzmaDB.Outbox.HTTP
 open OzmaDB.OutboxWorker
@@ -433,16 +434,14 @@ let private setupResponseCompression (webAppBuilder: WebApplicationBuilder) =
     // Compression happens on the request thread while the response is written, so on large
     // payloads the level is a direct latency trade-off; `ozmaDB.compressionLevel` makes it
     // tunable without a rebuild.
+    let ozmadbSection = webAppBuilder.Configuration.GetSection("OzmaDB")
+
     let level =
-        match
-            webAppBuilder.Configuration
-                .GetSection("OzmaDB")
-                .GetValue("CompressionLevel", "optimal")
-        with
-        | "fastest" -> CompressionLevel.Fastest
+        match (string ozmadbSection.["CompressionLevel"]).ToLowerInvariant() with
         | "smallest" -> CompressionLevel.SmallestSize
         | "none" -> CompressionLevel.NoCompression
-        | _ -> CompressionLevel.Optimal
+        // Fails on unknown values.
+        | _ -> ozmadbSection.GetValue("CompressionLevel", CompressionLevel.Optimal)
 
     let configureBrotli (options: BrotliCompressionProviderOptions) = options.Level <- level
 
@@ -471,9 +470,7 @@ let private setupEventLogger (webAppBuilder: WebApplicationBuilder) =
 
         let settings =
             { QueueCapacity = eventLoggerSection.GetValue("QueueCapacity", defaultEventLoggerSettings.QueueCapacity)
-              MaxFieldLength = eventLoggerSection.GetValue("MaxFieldLength", defaultEventLoggerSettings.MaxFieldLength)
-              WriteEventSampleRate =
-                eventLoggerSection.GetValue("WriteEventSampleRate", defaultEventLoggerSettings.WriteEventSampleRate) }
+              MaxFieldLength = eventLoggerSection.GetValue("MaxFieldLength", defaultEventLoggerSettings.MaxFieldLength) }
 
         new EventLogger(logFactory, settings)
     // https://stackoverflow.com/a/59089881
@@ -481,6 +478,32 @@ let private setupEventLogger (webAppBuilder: WebApplicationBuilder) =
 
     ignore
     <| services.AddHostedService(fun sp -> sp.GetRequiredService<EventLogger>())
+
+let private getOutboundHttpPolicy (ozmadbSection: IConfigurationSection) : OutboundHttpPolicy =
+    let section = ozmadbSection.GetSection("JavaScript").GetSection("Http")
+    let defaults = defaultOutboundHttpPolicy
+
+    normalizePolicy
+        { Enabled = section.GetValue("Enabled", defaults.Enabled)
+          AllowedHosts =
+            section.GetSection("AllowedHosts").GetChildren()
+            |> Seq.map (fun c -> c.Value)
+            |> Seq.filter (String.IsNullOrWhiteSpace >> not)
+            |> Seq.toArray
+          DefaultTimeoutMs = section.GetValue("DefaultTimeoutMs", defaults.DefaultTimeoutMs)
+          MaxTimeoutMs = section.GetValue("MaxTimeoutMs", defaults.MaxTimeoutMs)
+          MaxRetries = section.GetValue("MaxRetries", defaults.MaxRetries)
+          RetryBaseDelayMs = section.GetValue("RetryBaseDelayMs", defaults.RetryBaseDelayMs)
+          MaxResponseBytes = section.GetValue("MaxResponseBytes", defaults.MaxResponseBytes)
+          UserAgent = section.GetValue("UserAgent", defaults.UserAgent) }
+
+let private getInstanceWorkerSettings (section: IConfigurationSection) : InstanceWorkerSettings =
+    let defaults = defaultInstanceWorkerSettings
+
+    { PollDelayMs = section.GetValue("PollDelayMs", defaults.PollDelayMs)
+      MaxIdlePollDelayMs = section.GetValue("MaxIdlePollDelayMs", defaults.MaxIdlePollDelayMs)
+      MaxBatchPerConnection = section.GetValue("MaxBatchPerConnection", defaults.MaxBatchPerConnection)
+      MaxParallelInstances = section.GetValue("MaxParallelInstances", defaults.MaxParallelInstances) }
 
 let private setupInstancesCache (webAppBuilder: WebApplicationBuilder) =
     let configPath = webAppBuilder.Configuration.["ConfigPath"]
@@ -496,32 +519,16 @@ let private setupInstancesCache (webAppBuilder: WebApplicationBuilder) =
 
     let preload = resolvePreload sourcePreload
 
-    let jsHttpSection = ozmadbSection.GetSection("JavaScript").GetSection("Http")
     let jsOutboxSection = ozmadbSection.GetSection("JavaScript").GetSection("Outbox")
     let jsEventsSection = ozmadbSection.GetSection("JavaScript").GetSection("Events")
 
-    let allowedHosts =
-        jsHttpSection.GetSection("AllowedHosts").GetChildren()
-        |> Seq.map (fun c -> c.Value)
-        |> Seq.filter (String.IsNullOrWhiteSpace >> not)
-        |> Seq.toArray
-
-    let jsHttpPolicy =
-        { Enabled = jsHttpSection.GetValue("Enabled", false)
-          AllowedHosts = allowedHosts
-          DefaultTimeoutMs = jsHttpSection.GetValue("DefaultTimeoutMs", 5000)
-          MaxTimeoutMs = jsHttpSection.GetValue("MaxTimeoutMs", 15000)
-          MaxRetries = jsHttpSection.GetValue("MaxRetries", 2)
-          RetryBaseDelayMs = jsHttpSection.GetValue("RetryBaseDelayMs", 200)
-          UserAgent = jsHttpSection.GetValue("UserAgent", "ozmadb/0.0") }
-
     let jsOutboxSettings =
-        { Enabled = jsOutboxSection.GetValue("Enabled", true)
-          DefaultTimeoutMs = jsOutboxSection.GetValue("DefaultTimeoutMs", 5000)
-          MaxTimeoutMs = jsOutboxSection.GetValue("MaxTimeoutMs", 15000)
-          MaxRetries = jsOutboxSection.GetValue("MaxRetries", 5)
-          RetryBaseDelayMs = jsOutboxSection.GetValue("RetryBaseDelayMs", 500)
-          MaxBodyBytes = jsOutboxSection.GetValue("MaxBodyBytes", 256 * 1024) }
+        { Enabled = jsOutboxSection.GetValue("Enabled", defaultJSOutboxSettings.Enabled)
+          DefaultTimeoutMs = jsOutboxSection.GetValue("DefaultTimeoutMs", defaultJSOutboxSettings.DefaultTimeoutMs)
+          MaxTimeoutMs = jsOutboxSection.GetValue("MaxTimeoutMs", defaultJSOutboxSettings.MaxTimeoutMs)
+          MaxRetries = jsOutboxSection.GetValue("MaxRetries", defaultJSOutboxSettings.MaxRetries)
+          RetryBaseDelayMs = jsOutboxSection.GetValue("RetryBaseDelayMs", defaultJSOutboxSettings.RetryBaseDelayMs)
+          MaxBodyBytes = jsOutboxSection.GetValue("MaxBodyBytes", defaultJSOutboxSettings.MaxBodyBytes) }
 
     let jsWriteEventSettings =
         { Enabled = jsEventsSection.GetValue("Enabled", defaultJSWriteEventSettings.Enabled)
@@ -530,7 +537,7 @@ let private setupInstancesCache (webAppBuilder: WebApplicationBuilder) =
           LogDetails = jsEventsSection.GetValue("LogDetails", defaultJSWriteEventSettings.LogDetails) }
 
     let jsHostSettings =
-        { HttpPolicy = jsHttpPolicy
+        { HttpPolicy = getOutboundHttpPolicy ozmadbSection
           Outbox = jsOutboxSettings
           Events = jsWriteEventSettings }
 
@@ -540,6 +547,9 @@ let private setupInstancesCache (webAppBuilder: WebApplicationBuilder) =
               LoggerFactory = sp.GetRequiredService<ILoggerFactory>()
               EventLogger = sp.GetRequiredService<EventLogger>()
               AllowAutoMark = ozmadbSection.GetValue("AllowAutoMark", false)
+              MainFieldSearchIndexes = ozmadbSection.GetValue("MainFieldSearchIndexes", false)
+              VersionCheckInterval =
+                TimeSpan.FromMilliseconds(float (ozmadbSection.GetValue("VersionCheckIntervalMs", 500)))
               JSHostSettings = jsHostSettings }
 
         InstancesCacheStore cacheParams
@@ -548,36 +558,24 @@ let private setupInstancesCache (webAppBuilder: WebApplicationBuilder) =
 
 let private setupOutboxWorker (webAppBuilder: WebApplicationBuilder) =
     let ozmadbSection = webAppBuilder.Configuration.GetSection("OzmaDB")
-    let jsHttpSection = ozmadbSection.GetSection("JavaScript").GetSection("Http")
     let outboxWorkerSection = ozmadbSection.GetSection("OutboxWorker")
     let services = webAppBuilder.Services
 
-    let allowedHosts =
-        jsHttpSection.GetSection("AllowedHosts").GetChildren()
-        |> Seq.map (fun c -> c.Value)
-        |> Seq.filter (String.IsNullOrWhiteSpace >> not)
-        |> Seq.toArray
-
-    let policy =
-        { Enabled = jsHttpSection.GetValue("Enabled", false)
-          AllowedHosts = allowedHosts
-          DefaultTimeoutMs = jsHttpSection.GetValue("DefaultTimeoutMs", 5000)
-          MaxTimeoutMs = jsHttpSection.GetValue("MaxTimeoutMs", 15000)
-          MaxRetries = jsHttpSection.GetValue("MaxRetries", 2)
-          RetryBaseDelayMs = jsHttpSection.GetValue("RetryBaseDelayMs", 200)
-          UserAgent = jsHttpSection.GetValue("UserAgent", "ozmadb/0.0") }
+    let policy = getOutboundHttpPolicy ozmadbSection
 
     let settings =
-        { PollDelayMs = outboxWorkerSection.GetValue("PollDelayMs", defaultOutboxWorkerSettings.PollDelayMs)
-          MaxBatchPerConnection =
-            outboxWorkerSection.GetValue("MaxBatchPerConnection", defaultOutboxWorkerSettings.MaxBatchPerConnection) }
+        { CallbackMaxRunTime =
+            outboxWorkerSection.GetValue("CallbackMaxRunTime", defaultOutboxWorkerSettings.CallbackMaxRunTime)
+          ShutdownGracePeriod =
+            outboxWorkerSection.GetValue("ShutdownGracePeriod", defaultOutboxWorkerSettings.ShutdownGracePeriod)
+          Worker = getInstanceWorkerSettings outboxWorkerSection }
 
     ignore
     <| services.AddHostedService(fun sp ->
         let loggerFactory = sp.GetRequiredService<ILoggerFactory>()
         let instancesCache = sp.GetRequiredService<InstancesCacheStore>()
-        let instancesSource = sp.GetRequiredService<IInstancesSource>()
-        new OutboxWorker(loggerFactory, instancesCache, instancesSource, policy, settings))
+        let discovery = sp.GetRequiredService<InstanceDiscovery>()
+        new OutboxWorker(loggerFactory, instancesCache, discovery, policy, settings))
 
 let private setupTimeTriggersWorker (webAppBuilder: WebApplicationBuilder) =
     let workerSection =
@@ -588,14 +586,16 @@ let private setupTimeTriggersWorker (webAppBuilder: WebApplicationBuilder) =
     let services = webAppBuilder.Services
 
     let settings =
-        { MaxRunTime = workerSection.GetValue("MaxRunTime", defaultTimeTriggersWorkerSettings.MaxRunTime) }
+        { MaxRunTime = workerSection.GetValue("MaxRunTime", defaultTimeTriggersWorkerSettings.MaxRunTime)
+          MaxAttempts = workerSection.GetValue("MaxAttempts", defaultTimeTriggersWorkerSettings.MaxAttempts)
+          Worker = getInstanceWorkerSettings workerSection }
 
     ignore
     <| services.AddHostedService(fun sp ->
         let loggerFactory = sp.GetRequiredService<ILoggerFactory>()
         let instancesCache = sp.GetRequiredService<InstancesCacheStore>()
-        let instancesSource = sp.GetRequiredService<IInstancesSource>()
-        new TimeTriggersWorker(loggerFactory, instancesCache, instancesSource, settings))
+        let discovery = sp.GetRequiredService<InstanceDiscovery>()
+        new TimeTriggersWorker(loggerFactory, instancesCache, discovery, settings))
 
 let private setupInstancesSource (webAppBuilder: WebApplicationBuilder) =
     let ozmadbSection = webAppBuilder.Configuration.GetSection("OzmaDB")
@@ -656,6 +656,7 @@ let private setupInstancesSource (webAppBuilder: WebApplicationBuilder) =
         | source -> failwithf "Invalid instancesSource: %s" source
 
     ignore <| services.AddSingleton<IInstancesSource>(getInstancesSource)
+    ignore <| services.AddSingleton<InstanceDiscovery>()
 
 let private setupHttpUtils (webAppBuilder: WebApplicationBuilder) =
     let ozmadbSection = webAppBuilder.Configuration.GetSection("OzmaDB")

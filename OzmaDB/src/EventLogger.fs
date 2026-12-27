@@ -3,12 +3,14 @@ module OzmaDB.EventLogger
 open System
 open System.Data
 open System.Collections.Generic
-open System.Reflection
+open System.Text
 open System.Threading
 open System.Threading.Tasks
 open System.Threading.Channels
 open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Logging
+open Newtonsoft.Json
+open Npgsql
 
 open OzmaDB.OzmaUtils
 open OzmaDBSchema.System
@@ -16,13 +18,20 @@ open OzmaDB.Connection
 
 type EventLoggerSettings =
     { QueueCapacity: int
-      MaxFieldLength: int
-      WriteEventSampleRate: float }
+      MaxFieldLength: int }
 
 let defaultEventLoggerSettings =
     { QueueCapacity = 10000
-      MaxFieldLength = 16384
-      WriteEventSampleRate = 1.0 }
+      MaxFieldLength = 16384 }
+
+// PostgreSQL has rejected the data itself, so other entries may still be fine.
+let rec private isInvalidEntryException (e: exn) =
+    match e with
+    | null -> false
+    // Data exceptions and constraint violations.
+    | :? PostgresException as e when e.SqlState.StartsWith "22" || e.SqlState.StartsWith "23" -> true
+    | :? EncoderFallbackException -> true
+    | e -> isInvalidEntryException e.InnerException
 
 type EventLogger(loggerFactory: ILoggerFactory, settings: EventLoggerSettings) =
     inherit BackgroundService()
@@ -46,68 +55,54 @@ type EventLogger(loggerFactory: ILoggerFactory, settings: EventLoggerSettings) =
 
     let logger = loggerFactory.CreateLogger<EventLogger>()
 
-    let sampleRate =
-        if
-            Double.IsNaN(settings.WriteEventSampleRate)
-            || Double.IsInfinity(settings.WriteEventSampleRate)
-        then
-            1.0
-        else
-            min 1.0 (max 0.0 settings.WriteEventSampleRate)
-
-    let truncateString (value: string) =
+    // These columns are jsonb, so the result has to stay valid JSON.
+    let truncateField (value: string) =
         if
             settings.MaxFieldLength <= 0
-            || String.IsNullOrEmpty(value)
+            || isNull value
             || value.Length <= settings.MaxFieldLength
         then
             value
         else
-            value.Substring(0, settings.MaxFieldLength) + "...[truncated]"
+            JsonConvert.SerializeObject
+                {| truncated = true
+                   value = String.truncate settings.MaxFieldLength value |}
 
-    let eventEntryType = typeof<EventEntry>
+    let saveEntries
+        (connectionString: string)
+        (entries: EventEntry seq)
+        (cancellationToken: CancellationToken)
+        : Task<int> =
+        openAndCheckTransaction loggerFactory connectionString IsolationLevel.ReadCommitted cancellationToken
+        <| fun transaction ->
+            task {
+                transaction.System.Events.AddRange(entries)
+                let! changed = transaction.Commit(cancellationToken)
+                do! (transaction.Connection :> IAsyncDisposable).DisposeAsync()
+                return changed
+            }
 
-    let tryGetProperty (name: string) : PropertyInfo option =
-        eventEntryType.GetProperty(name, BindingFlags.Public ||| BindingFlags.Instance)
-        |> Option.ofObj
+    let saveInstanceEntries
+        (connectionString: string)
+        (entries: List<EventEntry>)
+        (cancellationToken: CancellationToken)
+        : Task<int> =
+        task {
+            try
+                return! saveEntries connectionString entries cancellationToken
+            with e when entries.Count > 1 && isInvalidEntryException e ->
+                logger.LogWarning(e, "Failed to save {count} events together, saving them one by one", entries.Count)
+                let mutable totalChanged = 0
 
-    let requestProp = tryGetProperty "Request"
-    let responseProp = tryGetProperty "Response"
-    let errorProp = tryGetProperty "Error"
-    let detailsProp = tryGetProperty "Details"
-    let typeProp = tryGetProperty "Type"
+                for entry in entries do
+                    try
+                        let! changed = saveEntries connectionString [| entry |] cancellationToken
+                        totalChanged <- totalChanged + changed
+                    with e ->
+                        logger.LogError(e, "Exception while logging event")
 
-    let truncateField (prop: PropertyInfo option) (entry: EventEntry) =
-        match prop with
-        | None -> ()
-        | Some p ->
-            match p.GetValue(entry) with
-            | :? string as v when not <| String.IsNullOrEmpty(v) ->
-                let next = truncateString v
-
-                if not <| obj.ReferenceEquals(v, next) then
-                    p.SetValue(entry, next)
-            | _ -> ()
-
-    let sanitizeEntry (entry: EventEntry) =
-        truncateField requestProp entry
-        truncateField responseProp entry
-        truncateField errorProp entry
-        truncateField detailsProp entry
-        entry
-
-    let isWriteEvent (entry: EventEntry) =
-        match typeProp with
-        | Some p ->
-            match p.GetValue(entry) with
-            | :? string as v -> String.Equals(v, "writeEvent", StringComparison.Ordinal)
-            | _ -> false
-        | None -> false
-
-    let shouldKeep (entry: EventEntry) =
-        not (isWriteEvent entry)
-        || sampleRate >= 1.0
-        || Random.Shared.NextDouble() <= sampleRate
+                return totalChanged
+        }
 
     override this.ExecuteAsync(cancellationToken: CancellationToken) : Task =
         task {
@@ -115,51 +110,16 @@ type EventLogger(loggerFactory: ILoggerFactory, settings: EventLoggerSettings) =
                 match! chan.Reader.WaitToReadAsync cancellationToken with
                 | false -> ()
                 | true ->
-                    let databaseConnections = Dictionary<string, DatabaseTransaction>()
+                    let batches = Dictionary<string, List<EventEntry>>()
+                    let mutable hasEntries = true
 
-                    use _ =
-                        Task.toDisposable
-                        <| fun () ->
-                            task {
-                                for KeyValue(connectionString, transaction) in databaseConnections do
-                                    do! (transaction :> IAsyncDisposable).DisposeAsync()
-                                    do! (transaction.Connection :> IAsyncDisposable).DisposeAsync()
-                            }
-
-                    do!
-                        Task.loop ()
-                        <| fun () ->
-                            task {
-                                match chan.Reader.TryRead() with
-                                | (false, _) -> return Task.StopLoop()
-                                | (true, (connectionString, entry)) ->
-                                    try
-                                        match databaseConnections.TryGetValue(connectionString) with
-                                        | (false, _) ->
-                                            let! transaction =
-                                                openAndCheckTransaction
-                                                    loggerFactory
-                                                    connectionString
-                                                    IsolationLevel.ReadCommitted
-                                                    cancellationToken
-                                                <| fun transaction ->
-                                                    task {
-                                                        let! _ = transaction.System.Events.AddAsync(entry)
-                                                        // Check that connection works the first time.
-                                                        let! _ = transaction.System.SaveChangesAsync(cancellationToken)
-
-                                                        return transaction
-                                                    }
-
-                                            databaseConnections.Add(connectionString, transaction)
-                                        | (true, transaction) ->
-                                            let! _ = transaction.System.Events.AddAsync(entry)
-                                            ()
-                                    with ex ->
-                                        logger.LogError(ex, "Exception while logging event")
-
-                                    return Task.NextLoop()
-                            }
+                    while hasEntries do
+                        match chan.Reader.TryRead() with
+                        | (false, _) -> hasEntries <- false
+                        | (true, (connectionString, entry)) ->
+                            match batches.TryGetValue(connectionString) with
+                            | (true, entries) -> entries.Add(entry)
+                            | (false, _) -> batches.Add(connectionString, List<EventEntry>([| entry |]))
 
                     let dropped = Interlocked.Exchange(&droppedCount, 0L)
 
@@ -168,19 +128,20 @@ type EventLogger(loggerFactory: ILoggerFactory, settings: EventLoggerSettings) =
 
                     let mutable totalChanged = 0
 
-                    for KeyValue(connectionString, transaction) in databaseConnections do
+                    for KeyValue(connectionString, entries) in batches do
                         try
-                            let! changed = transaction.Commit(cancellationToken)
+                            let! changed = saveInstanceEntries connectionString entries cancellationToken
                             totalChanged <- totalChanged + changed
                         with ex ->
-                            logger.LogError(ex, "Exception while commiting logged event")
+                            logger.LogError(ex, "Exception while logging {count} events", entries.Count)
 
                     if totalChanged > 0 then
                         logger.LogInformation("Logged {count} events into databases", totalChanged)
         }
 
     member this.WriteEvent(connectionString: string, entry: EventEntry) =
-        if shouldKeep entry then
-            let sanitized = sanitizeEntry entry
-
-            ignore <| chan.Writer.TryWrite((connectionString, sanitized))
+        entry.Request <- truncateField entry.Request
+        entry.Response <- truncateField entry.Response
+        entry.Details <- truncateField entry.Details
+        entry.Error <- truncateField entry.Error
+        ignore <| chan.Writer.TryWrite((connectionString, entry))

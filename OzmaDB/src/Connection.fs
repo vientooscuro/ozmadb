@@ -218,7 +218,8 @@ let openAndCheckTransaction
             with
             // SQL states:
             // 57P01: terminating connection due to administrator command
-            | :? PostgresException as ex when ex.SqlState = "57P01" ->
+            // It can arrive wrapped by EF Core or `QueryConnection`.
+            | IsPostgresException ex when ex.SqlState = "57P01" ->
                 do! (transaction :> IAsyncDisposable).DisposeAsync()
                 do! (connection :> IAsyncDisposable).DisposeAsync()
                 logger.LogWarning("Stale connection detected, trying to reconnect")

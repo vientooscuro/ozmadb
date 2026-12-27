@@ -19,7 +19,6 @@ open OzmaDB.Attributes.Merge
 module SQL = OzmaDB.SQL.Utils
 module SQL = OzmaDB.SQL.AST
 module SQL = OzmaDB.SQL.Rename
-module SQLA = OzmaDB.SQL.AST
 
 type DomainIdColumn = int
 
@@ -139,6 +138,8 @@ let private columnSQLType: GenericColumnType<'a> -> SQL.SimpleValueType option =
 let private compileSQLColumnType (typ: SQL.SimpleValueType) =
     typ |> SQL.mapValueType (fun x -> x.ToSQLRawString())
 
+let private requestLinesNumberDbType = compileSQLColumnType (SQL.VTScalar SQL.STInt)
+
 // Best-effort type of an already compiled expression. Set operations pad the branches
 // that lack a meta column with NULL, and PostgreSQL types a group of branches that are
 // all NULL for a column as `text` — which then refuses to match the concrete type the
@@ -146,7 +147,7 @@ let private compileSQLColumnType (typ: SQL.SimpleValueType) =
 let rec private tryValueExprType: SQL.ValueExpr -> SQL.SimpleValueType option =
     function
     | SQL.VECast(_, typ) -> SQL.findSimpleValueType typ
-    | SQL.VEValue value -> tryValueType value
+    | SQL.VEValue value -> OzmaDB.SQL.Typecheck.valueSimpleType value
     | SQL.VECase(cases, els) ->
         let fromCases = cases |> Seq.tryPick (fun (_, result) -> tryValueExprType result)
 
@@ -154,35 +155,6 @@ let rec private tryValueExprType: SQL.ValueExpr -> SQL.SimpleValueType option =
         | Some typ -> Some typ
         | None -> Option.bind tryValueExprType els
     | _ -> None
-
-and private tryValueType: SQL.Value -> SQL.SimpleValueType option =
-    function
-    | SQL.VInt _ -> Some(SQL.VTScalar SQL.STInt)
-    | SQL.VBigInt _ -> Some(SQL.VTScalar SQL.STBigInt)
-    | SQL.VDecimal _ -> Some(SQL.VTScalar SQL.STDecimal)
-    | SQL.VString _ -> Some(SQL.VTScalar SQL.STString)
-    | SQL.VBool _ -> Some(SQL.VTScalar SQL.STBool)
-    | SQL.VDateTime _ -> Some(SQL.VTScalar SQL.STDateTime)
-    | SQL.VLocalDateTime _ -> Some(SQL.VTScalar SQL.STLocalDateTime)
-    | SQL.VDate _ -> Some(SQL.VTScalar SQL.STDate)
-    | SQL.VInterval _ -> Some(SQL.VTScalar SQL.STInterval)
-    | SQL.VRegclass _ -> Some(SQL.VTScalar SQL.STRegclass)
-    | SQL.VJson _ -> Some(SQL.VTScalar SQL.STJson)
-    | SQL.VUuid _ -> Some(SQL.VTScalar SQL.STUuid)
-    | SQL.VIntArray _ -> Some(SQL.VTArray SQL.STInt)
-    | SQL.VBigIntArray _ -> Some(SQL.VTArray SQL.STBigInt)
-    | SQL.VDecimalArray _ -> Some(SQL.VTArray SQL.STDecimal)
-    | SQL.VStringArray _ -> Some(SQL.VTArray SQL.STString)
-    | SQL.VBoolArray _ -> Some(SQL.VTArray SQL.STBool)
-    | SQL.VDateTimeArray _ -> Some(SQL.VTArray SQL.STDateTime)
-    | SQL.VLocalDateTimeArray _ -> Some(SQL.VTArray SQL.STLocalDateTime)
-    | SQL.VDateArray _ -> Some(SQL.VTArray SQL.STDate)
-    | SQL.VIntervalArray _ -> Some(SQL.VTArray SQL.STInterval)
-    | SQL.VRegclassArray _ -> Some(SQL.VTArray SQL.STRegclass)
-    | SQL.VJsonArray _ -> Some(SQL.VTArray SQL.STJson)
-    | SQL.VUuidArray _ -> Some(SQL.VTArray SQL.STUuid)
-    | SQL.VNull
-    | SQL.VInvalid -> None
 
 type ColumnType = GenericColumnType<FieldName>
 
@@ -253,31 +225,13 @@ let private resultMetaColumn (expr: SQL.ValueExpr) : ResultMetaColumn =
         { emptyColumnMetaInfo with
             ValueType = tryValueExprType expr } }
 
-let private viewReferenceAttributeName = OzmaQLName "view_reference"
-let private linkAttributeName = OzmaQLName "link"
+// `id @{ main_pun = true }` adds the main field of the entity as a pun, like references have.
+let private mainPunAttributeName = OzmaQLName "main_pun"
 
-let private outputAttributeNames (attrName: AttributeName) : AttributeName[] =
-    if attrName = viewReferenceAttributeName then
-        [| attrName; linkAttributeName |]
-    else
-        [| attrName |]
-
-let private forceSingleRowAttribute (attrName: AttributeName) (attr: ResolvedBoundAttribute) =
-    // `view_reference = &schema.view` is a static column-level hint, even if dependency was omitted.
-    attrName = viewReferenceAttributeName
-    && match attr.Expression with
-       | BAExpr(FEValue(FUserViewRef _)) -> true
-       | _ -> false
-
-let private getSingleRowAttributeExpr
-    (attrName: AttributeName)
-    (attr: ResolvedBoundAttribute)
-    (expr: SQL.ValueExpr)
-    : SQL.ValueExpr option =
-    if attr.Dependency = DSPerRow && not (forceSingleRowAttribute attrName attr) then
-        None
-    else
-        Some expr
+let private hasMainPun (attributes: ResolvedBoundAttributesMap) =
+    match Map.tryFind mainPunAttributeName attributes with
+    | Some { Expression = BAExpr(FEValue(FBool true)) } -> true
+    | _ -> false
 
 // Expressions are not fully assembled right away. Instead we build SELECTs with no selected columns
 // and this record in `extra`. During first pass through a union expression we collect signatures
@@ -739,14 +693,24 @@ type private ExprContext =
       EntityAttributes: EntityAttributesMap
       Flags: ExprCompilationFlags
       JoinNamespace: JoinNamespace
-      RefContext: ReferenceContext }
+      RefContext: ReferenceContext
+      // `request_lines_number()` is only known after counting rows, so the rows query can't use it.
+      AllowRequestLinesNumber: bool }
 
 let private rootExprContext =
     { CTEs = Map.empty
       EntityAttributes = Map.empty
       Flags = emptyExprCompilationFlags
       JoinNamespace = rootJoinNamespace
-      RefContext = RCExpr }
+      RefContext = RCExpr
+      AllowRequestLinesNumber = false }
+
+let private attributeContext (isTopLevel: bool) (dependency: DependencyStatus) (ctx: ExprContext) : ExprContext =
+    if isTopLevel && dependency <> DSPerRow then
+        { ctx with
+            AllowRequestLinesNumber = true }
+    else
+        ctx
 
 let private selectSignature (half: HalfCompiledSingleSelect) : SelectSignature =
     { MetaColumns = half.MetaColumns |> Map.map (fun name col -> col.Info)
@@ -1137,11 +1101,6 @@ type private ExpandedFieldKey = DomainsTree<FromFieldKey>
 type CompilationFlags = { SubExprJoinNamespace: JoinNamespace }
 
 let defaultCompilationFlags = { SubExprJoinNamespace = rootJoinNamespace }
-let private requestLinesNumberFunction = OzmaQLName "request_lines_number"
-let private currentThemeFunction = OzmaQLName "current_theme"
-let private nowFunction = OzmaQLName "now"
-let private currentThemeGlobalArgument = OzmaQLName "theme"
-let private transactionTimeGlobalArgument = OzmaQLName "transaction_time"
 
 // Expects metadata:
 // * `FieldMeta` for all immediate FERefs in result expressions when meta columns are required;
@@ -1161,12 +1120,20 @@ type private QueryCompiler
     // Entities that are also read or changed with the permissions of the current role.
     let mutable restrictedEntities: Set<ResolvedEntityRef> = Set.empty
     let mutable referenceArgumentCache: Map<string, SQL.SelectExpr> = Map.empty
-    let requestLinesNumberPlaceholderId = arguments.NextPlaceholderId
+    let mutable requestLinesNumberPlaceholderId: int option = None
 
-    do
-        arguments <-
-            { arguments with
-                NextPlaceholderId = requestLinesNumberPlaceholderId + 1 }
+    let getRequestLinesNumberPlaceholder () =
+        match requestLinesNumberPlaceholderId with
+        | Some id -> id
+        | None ->
+            let id = arguments.NextPlaceholderId
+
+            arguments <-
+                { arguments with
+                    NextPlaceholderId = id + 1 }
+
+            requestLinesNumberPlaceholderId <- Some id
+            id
 
     let replacer = NameReplacer()
 
@@ -2106,22 +2073,14 @@ type private QueryCompiler
                     SQL.VEFunc(SQL.SQLName "jsonb_build_object", args)
             | FEFunc(name, args) ->
                 if name = requestLinesNumberFunction then
-                    if Array.isEmpty args then
-                        SQL.VEPlaceholder requestLinesNumberPlaceholderId
-                    else
+                    if not (Array.isEmpty args) then
                         raisef QueryCompileException "request_lines_number() expects no arguments"
-                else if name = currentThemeFunction then
-                    if Array.isEmpty args then
-                        let argType = getArgumentType (PGlobal currentThemeGlobalArgument)
-                        SQL.VECast(SQL.VEPlaceholder argType.PlaceholderId, argType.DbType)
-                    else
-                        raisef QueryCompileException "current_theme() expects no arguments"
-                else if name = nowFunction then
-                    if Array.isEmpty args then
-                        let argType = getArgumentType (PGlobal transactionTimeGlobalArgument)
-                        SQL.VECast(SQL.VEPlaceholder argType.PlaceholderId, argType.DbType)
-                    else
-                        raisef QueryCompileException "now() expects no arguments"
+
+                    if not ctx.AllowRequestLinesNumber then
+                        raisef QueryCompileException "request_lines_number() can only be used in non per-row attributes"
+
+                    // The placeholder is bound to an untyped `NULL` when the count is deferred.
+                    SQL.VECast(SQL.VEPlaceholder(getRequestLinesNumberPlaceholder ()), requestLinesNumberDbType)
                 else
                     let compArgs = Array.map traverse args
 
@@ -2137,14 +2096,7 @@ type private QueryCompiler
 
                 let compWindow: SQL.WindowClause =
                     { PartitionBy = Array.map traverse window.PartitionBy
-                      OrderBy =
-                        Array.map
-                            (fun (ord: WindowOrderColumn<EntityRef, LinkedBoundFieldRef>) ->
-                                { Expr = traverse ord.Expr
-                                  Order = Option.map compileOrder ord.Order
-                                  Nulls = Option.map compileNullsOrder ord.Nulls }
-                                : SQL.WindowOrderColumn)
-                            window.OrderBy }
+                      OrderBy = Array.map compileOrder' window.OrderBy }
 
                 SQL.VEWindowFunc(sqlName, compArgs, compWindow)
             | FEAggFunc(name, args, filter) ->
@@ -2154,30 +2106,15 @@ type private QueryCompiler
             | FEInheritedFrom(c, subEntityRef) -> compileTypeCheck true c subEntityRef
             | FEOfType(c, subEntityRef) -> compileTypeCheck false c subEntityRef
 
+        and compileOrder' (ord: ResolvedOrderColumn) : SQL.OrderColumn =
+            { Expr = traverse ord.Expr
+              Order = Option.map compileOrder ord.Order
+              Nulls = Option.map compileNullsOrder ord.Nulls }
+
         and compileAggExpr: ResolvedAggExpr -> SQL.AggExpr =
             function
-            | AEAll(exprs, orderBy) ->
-                let compiledOrderBy =
-                    Array.map
-                        (fun (ord: WindowOrderColumn<EntityRef, LinkedBoundFieldRef>) ->
-                            { Expr = traverse ord.Expr
-                              Order = Option.map compileOrder ord.Order
-                              Nulls = Option.map compileNullsOrder ord.Nulls }
-                            : SQL.WindowOrderColumn)
-                        orderBy
-
-                SQL.AEAll(Array.map traverse exprs, compiledOrderBy)
-            | AEDistinct(expr, orderBy) ->
-                let compiledOrderBy =
-                    Array.map
-                        (fun (ord: WindowOrderColumn<EntityRef, LinkedBoundFieldRef>) ->
-                            { Expr = traverse ord.Expr
-                              Order = Option.map compileOrder ord.Order
-                              Nulls = Option.map compileNullsOrder ord.Nulls }
-                            : SQL.WindowOrderColumn)
-                        orderBy
-
-                SQL.AEDistinct(traverse expr, compiledOrderBy)
+            | AEAll(exprs, orderBy) -> SQL.AEAll(Array.map traverse exprs, Array.map compileOrder' orderBy)
+            | AEDistinct(expr, orderBy) -> SQL.AEDistinct(traverse expr, Array.map compileOrder' orderBy)
             | AEStar -> SQL.AEStar
 
         let ret = traverse expr
@@ -2451,7 +2388,7 @@ type private QueryCompiler
         let ret =
             { Fields = fields
               Expr = SQL.DESelect expr
-              Materialized = cte.Materialized }
+              Materialized = Some <| Option.defaultValue false cte.Materialized }
             : SQL.CommonTableExpr
 
         (info, ret)
@@ -2524,7 +2461,9 @@ type private QueryCompiler
         let groupBy = Array.map compileGroupBy select.GroupBy
 
         let compileRowAttr (name, attr: ResolvedAttribute) =
-            let (newPaths, colExpr) = compileFieldExpr ctx paths attr.Expression
+            let (newPaths, colExpr) =
+                compileFieldExpr (attributeContext flags.IsTopLevel attr.Dependency ctx) paths attr.Expression
+
             paths <- newPaths
 
             let info =
@@ -2559,9 +2498,7 @@ type private QueryCompiler
             let (newPaths, resultColumn) = compileColumnResult ctx paths flags.IsTopLevel result
             paths <- newPaths
 
-            let hasViewReferenceAttribute =
-                Map.containsKey viewReferenceAttributeName result.Attributes
-                || Map.containsKey linkAttributeName result.Attributes
+            let hasMainPun = hasMainPun result.Attributes
 
             let getDefaultAttributes
                 (updateEntityRef: LinkedBoundFieldRef -> LinkedBoundFieldRef)
@@ -2591,23 +2528,24 @@ type private QueryCompiler
                                 compileBoundAttributeExpr ctx paths (FERef resultRef) converted
 
                             let mapping = boundAttributeToMapping attr.Attribute.Value.Expression
+                            let attrCol = CCCellAttribute name
                             paths <- newPaths
 
                             let info =
                                 { Mapping = mapping
                                   Dependency = attr.Attribute.Value.Dependency
                                   Internal = attr.Attribute.Value.Internal
-                                  SingleRow = getSingleRowAttributeExpr name attr.Attribute.Value compiled
+                                  SingleRow =
+                                    if attr.Attribute.Value.Dependency = DSPerRow then
+                                        None
+                                    else
+                                        Some compiled
                                   ValueType = tryValueExprType compiled }
 
                             let ret = { Expression = compiled; Info = info }
+                            Some(attrCol, ret)
 
-                            Some(
-                                outputAttributeNames name
-                                |> Seq.map (fun outputName -> (CCCellAttribute outputName, ret))
-                            )
-
-                    attrs |> Map.toSeq |> Seq.mapMaybe makeDefaultAttr |> Seq.collect id
+                    attrs |> Map.toSeq |> Seq.mapMaybe makeDefaultAttr
 
             let getDefaultArgumentAttributes (argExpr: ResolvedFieldExpr) (argInfo: CompiledArgument) =
                 let makeArgumentAttributeColumn (name: AttributeName, attr: ResolvedBoundAttribute) =
@@ -2713,7 +2651,7 @@ type private QueryCompiler
                             let (newPaths, punExpr) = compileLinkedFieldRef ctx paths punRef
                             paths <- newPaths
                             Seq.singleton (CCPun, resultMetaColumn punExpr)
-                        | _ when hasViewReferenceAttribute && finalRef.Name = funId ->
+                        | _ when hasMainPun && finalRef.Name = funId ->
                             Seq.singleton (CCPun, resultMetaColumn <| makeSystemColumn funMain)
                         | _ -> Seq.empty
 
@@ -2860,7 +2798,7 @@ type private QueryCompiler
 
                                     paths <- newPaths
                                     expr
-                                | _ when hasViewReferenceAttribute && info.Ref.Name = funId ->
+                                | _ when hasMainPun && info.Ref.Name = funId ->
                                     let mainArrow = { Name = funMain; AsRoot = false }
                                     let newName = getFieldName fieldInfo fieldRef.Name
 
@@ -3121,8 +3059,14 @@ type private QueryCompiler
         paths <- newPaths
 
         let compileAttr (attrName, attr: ResolvedBoundAttribute) =
+            let attrCol = CCCellAttribute attrName
+
             let (newPaths, ret) =
-                compileBoundAttributeExpr ctx paths result.Result attr.Expression
+                compileBoundAttributeExpr
+                    (attributeContext isTopLevel attr.Dependency ctx)
+                    paths
+                    result.Result
+                    attr.Expression
 
             let mapping = boundAttributeToMapping attr.Expression
 
@@ -3130,16 +3074,14 @@ type private QueryCompiler
                 { Mapping = mapping
                   Dependency = attr.Dependency
                   Internal = attr.Internal
-                  SingleRow = getSingleRowAttributeExpr attrName attr ret
+                  SingleRow = if attr.Dependency = DSPerRow then None else Some ret
                   ValueType = tryValueExprType ret }
 
             paths <- newPaths
             let ret = { Expression = ret; Info = info }
+            (attrCol, ret)
 
-            outputAttributeNames attrName
-            |> Seq.map (fun outputName -> (CCCellAttribute outputName, ret))
-
-        let attrs = result.Attributes |> Map.toSeq |> Seq.collect compileAttr |> Map.ofSeq
+        let attrs = result.Attributes |> Map.toSeq |> Seq.map compileAttr |> Map.ofSeq
 
         let name =
             match result.TryToName() with
@@ -3903,7 +3845,12 @@ type private QueryCompiler
                 let linkedRef = PLocal argName |> VRArgument |> resolvedRefFieldExpr
 
                 let (newPaths, colExpr) =
-                    compileBoundAttributeExpr rootExprContext emptyJoinPaths linkedRef attr.Expression
+                    compileBoundAttributeExpr
+                        { rootExprContext with
+                            AllowRequestLinesNumber = true }
+                        emptyJoinPaths
+                        linkedRef
+                        attr.Expression
 
                 if not <| Map.isEmpty newPaths.Map then
                     failwith "Unexpected join paths in argument atribute expression"
@@ -3980,146 +3927,6 @@ and private findSelectSingleRows
     (select: SQL.SelectExpr)
     : 'b seq =
     findSelectExprSingleRows f select.Tree
-
-let rec private containsPlaceholderInValueExpr (placeholderId: int) (expr: SQLA.ValueExpr) : bool =
-    let mutable found = false
-
-    let rec checkSelectExpr (select: SQL.SelectExpr) =
-        findSelectSingleRows
-            (fun _ _ colExpr ->
-                if containsPlaceholderInValueExpr placeholderId colExpr then
-                    Some()
-                else
-                    None)
-            select
-        |> Seq.iter ignore
-
-    SQL.iterValueExpr
-        { SQL.idValueExprIter with
-            Placeholder =
-                (fun id ->
-                    if id = placeholderId then
-                        found <- true)
-            Query = checkSelectExpr }
-        expr
-
-    found
-
-let private iterOrderLimitClause (f: SQLA.ValueExpr -> unit) (clause: SQLA.OrderLimitClause) =
-    Option.iter f clause.Limit
-    Option.iter f clause.Offset
-    clause.OrderBy |> Array.iter (fun ord -> f ord.Expr)
-
-let rec private iterTableExprValues (f: SQLA.ValueExpr -> unit) : SQLA.TableExpr -> unit =
-    function
-    | SQLA.TESelect sel -> iterSelectExprValues f sel
-    | SQLA.TEFunc(_, args) -> Array.iter f args
-
-and private iterFromExprValues (f: SQLA.ValueExpr -> unit) : SQLA.FromExpr -> unit =
-    function
-    | SQLA.FTable _ -> ()
-    | SQLA.FTableExpr expr -> iterTableExprValues f expr.Expression
-    | SQLA.FJoin join ->
-        iterFromExprValues f join.A
-        iterFromExprValues f join.B
-        Option.iter f join.Condition
-
-and private iterSelectTreeValues (f: SQLA.ValueExpr -> unit) : SQLA.SelectTreeExpr -> unit =
-    function
-    | SQLA.SSelect query ->
-        query.Columns
-        |> Array.iter (function
-            | SQLA.SCAll _ -> ()
-            | SQLA.SCExpr(_, expr) -> f expr)
-
-        Option.iter (iterFromExprValues f) query.From
-        Option.iter f query.Where
-        Array.iter f query.GroupBy
-        iterOrderLimitClause f query.OrderLimit
-    | SQLA.SValues values -> values |> Array.iter (Array.iter f)
-    | SQLA.SSetOp setOp ->
-        iterSelectExprValues f setOp.A
-        iterSelectExprValues f setOp.B
-        iterOrderLimitClause f setOp.OrderLimit
-
-and private iterSelectExprValues (f: SQLA.ValueExpr -> unit) (select: SQLA.SelectExpr) : unit =
-    let iterCommonTableExpr (cte: SQLA.CommonTableExpr) = iterDataExprValues f cte.Expr
-
-    Option.iter
-        (fun (ctes: SQLA.CommonTableExprs) -> ctes.Exprs |> Array.iter (fun (_, cte) -> iterCommonTableExpr cte))
-        select.CTEs
-
-    iterSelectTreeValues f select.Tree
-
-and private iterDataExprValues (f: SQLA.ValueExpr -> unit) : SQLA.DataExpr -> unit =
-    function
-    | SQLA.DESelect sel -> iterSelectExprValues f sel
-    | SQLA.DEInsert ins ->
-        Option.iter
-            (fun (ctes: SQLA.CommonTableExprs) ->
-                ctes.Exprs |> Array.iter (fun (_, cte) -> iterDataExprValues f cte.Expr))
-            ins.CTEs
-
-        match ins.Source with
-        | SQLA.ISDefaultValues -> ()
-        | SQLA.ISSelect sel -> iterSelectExprValues f sel
-        | SQLA.ISValues vals ->
-            vals
-            |> Array.iter (
-                Array.iter (function
-                    | SQLA.IVDefault -> ()
-                    | SQLA.IVExpr expr -> f expr)
-            )
-
-        Option.iter
-            (fun (onConflict: SQLA.OnConflictExpr) ->
-                match onConflict.Action with
-                | SQLA.CANothing -> ()
-                | SQLA.CAUpdate upd ->
-                    upd.Assignments
-                    |> Array.iter (function
-                        | SQLA.UAESet(_, insValue) ->
-                            match insValue with
-                            | SQLA.IVDefault -> ()
-                            | SQLA.IVExpr expr -> f expr
-                        | SQLA.UAESelect(_, sel) -> iterSelectExprValues f sel)
-
-                    Option.iter f upd.Where)
-            ins.OnConflict
-    | SQLA.DEUpdate upd ->
-        Option.iter
-            (fun (ctes: SQLA.CommonTableExprs) ->
-                ctes.Exprs |> Array.iter (fun (_, cte) -> iterDataExprValues f cte.Expr))
-            upd.CTEs
-
-        upd.Assignments
-        |> Array.iter (function
-            | SQLA.UAESet(_, insValue) ->
-                match insValue with
-                | SQLA.IVDefault -> ()
-                | SQLA.IVExpr expr -> f expr
-            | SQLA.UAESelect(_, sel) -> iterSelectExprValues f sel)
-
-        Option.iter (iterFromExprValues f) upd.From
-        Option.iter f upd.Where
-    | SQLA.DEDelete del ->
-        Option.iter
-            (fun (ctes: SQLA.CommonTableExprs) ->
-                ctes.Exprs |> Array.iter (fun (_, cte) -> iterDataExprValues f cte.Expr))
-            del.CTEs
-
-        Option.iter (iterFromExprValues f) del.Using
-        Option.iter f del.Where
-
-let private containsPlaceholderInSelect (placeholderId: int) (select: SQLA.SelectExpr) : bool =
-    let mutable found = false
-
-    let check expr =
-        if not found && containsPlaceholderInValueExpr placeholderId expr then
-            found <- true
-
-    iterSelectExprValues check select
-    found
 
 let rec private filterSelectExprColumns (f: int -> bool) : SQL.SelectTreeExpr -> SQL.SelectTreeExpr =
     function
@@ -4272,23 +4079,18 @@ let compileViewExpr
     let columnIsPerRow i = columnInfoIsPerRow allColumns.[i]
     let perRowExpr = filterSelectColumns columnIsPerRow expr
     let perRowColumns = Array.filter columnInfoIsPerRow allColumns
-    let requestLinesNumberPlaceholderId = compiler.RequestLinesNumberPlaceholderId
-
-    if containsPlaceholderInSelect requestLinesNumberPlaceholderId perRowExpr then
-        raisef QueryCompileException "request_lines_number() can only be used in non per-row attributes"
 
     let allNonPerRowColumns = Seq.append argAttrs nonPerRowColumns
 
-    let isConstNonPerRowColumn (info, expr) =
-        columnIsConst info
-        && not (containsPlaceholderInValueExpr requestLinesNumberPlaceholderId expr)
-
     let (constColumns, singleRowColumns) =
-        Seq.partition isConstNonPerRowColumn allNonPerRowColumns
+        Seq.partition (fst >> columnIsConst) allNonPerRowColumns
 
-    let usesRequestLinesNumber =
-        allNonPerRowColumns
-        |> Seq.exists (snd >> containsPlaceholderInValueExpr requestLinesNumberPlaceholderId)
+    match expr.Tree with
+    | SQL.SSelect _ -> ()
+    | _ when Option.isNone compiler.RequestLinesNumberPlaceholderId -> ()
+    | _ ->
+        // Attributes of set operations are always computed for each row.
+        raisef QueryCompileException "request_lines_number() can only be used in non per-row attributes"
 
     let attrQuery =
         { CTEs = expr.CTEs
@@ -4308,11 +4110,7 @@ let compileViewExpr
             Some mainEntity.Root
 
     { Pragmas = Map.mapWithKeys compilePragma viewExpr.Pragmas
-      RequestLinesNumberPlaceholderId =
-        if usesRequestLinesNumber then
-            Some requestLinesNumberPlaceholderId
-        else
-            None
+      RequestLinesNumberPlaceholderId = compiler.RequestLinesNumberPlaceholderId
       RequestLinesNumberBaseExpression = None
       DeferRequestLinesNumber = false
       SingleRowQuery = attrQuery

@@ -1504,6 +1504,27 @@ type private Phase3Resolver(layout: Layout, internallyDeletedEntities: Set<Resol
 
     member this.ResolveLayout() = resolveLayout ()
 
+// Elements would be saved as raw ids, which mean nothing in another instance.
+// Not a part of `resolveLayout`, so that a database which already has such fields can still be loaded.
+let checkSaveRestoredArrays (layout: Layout) =
+    let checkEntity (entityRef: ResolvedEntityRef) (entity: ResolvedEntity) =
+        for KeyValue(fieldName, field) in entity.ColumnFields do
+            match field.FieldType with
+            | FTArray(SFTReference(refEntityRef, opts)) ->
+                raisef
+                    ResolveLayoutException
+                    "Array of references to %O in save-restored column %O is not yet supported"
+                    refEntityRef
+                    { Entity = entityRef; Name = fieldName }
+            | _ -> ()
+
+    for entityRef in layout.SaveRestoredEntities do
+        let entity = layout.FindEntity entityRef |> Option.get
+        checkEntity entityRef entity
+
+        for childRef in Map.keys entity.Children do
+            checkEntity childRef (layout.FindEntity childRef |> Option.get)
+
 let resolveLayout (forceAllowBroken: bool) (layout: SourceLayout) : Layout =
     let phase1 = Phase1Resolver layout
     let entities = phase1.ResolveLayout()

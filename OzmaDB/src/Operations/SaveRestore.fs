@@ -251,6 +251,13 @@ type private ColumnSourceBuilder(layout: Layout, firstIndex: int) =
                     getKeyColumnSources isSchemaKey path refEntityRef refEntity refConstr
 
                 CVSRef(refEntityRef, sourceRef)
+        // Can only be reached in databases created before `checkSaveRestoredArrays`.
+        | FTArray(SFTReference(refEntityRef, opts)) ->
+            raisef
+                RestoreSchemaException
+                "Array of references to %O in save-restored column %O is not yet supported"
+                refEntityRef
+                fieldRef
         | _ ->
             let idx = firstIndex + columns.Count
             let col = List.rev path

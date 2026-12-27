@@ -79,8 +79,7 @@ let private loadPgFunctions
     : Task<SQL.PgFunctions> =
     task {
         use pg = createPgCatalogContext transaction
-        let! procs = pg.GetPgCatalogFunctions(cancellationToken)
-        let! safeFunctions = pg.GetSafePgCatalogFunctionNames(cancellationToken)
+        let! catalog = pg.GetPgCatalogFunctions(cancellationToken)
 
         let! userFunctions =
             transaction.System.UserFunctions
@@ -89,9 +88,9 @@ let private loadPgFunctions
                 .ToListAsync(cancellationToken)
 
         let functions: SQL.PgFunctions =
-            { Signatures = SQL.buildPgCatalogFunctions procs
+            { Signatures = SQL.buildPgCatalogFunctions catalog.Functions
               // User functions are registered by an administrator to be called from queries.
-              Unprivileged = Seq.append safeFunctions userFunctions |> Seq.map SQL.SQLName |> Set.ofSeq }
+              Unprivileged = Seq.append catalog.SafeNames userFunctions |> Seq.map SQL.SQLName |> Set.ofSeq }
 
         return functions
     }
@@ -119,10 +118,6 @@ let private versionField = "StateVersion"
 // Capacity of the anonymous user view / command caches.
 let private anonymousCacheCapacity = 1024
 
-// How long we trust a previously read state version before checking the database again.
-// Verifying it costs a separate transaction and a round trip on every single request, while
-// migrations are rare and `GetCache` already tolerates racing with them.
-let private versionCheckInterval = TimeSpan.FromMilliseconds 500.0
 let private fallbackVersion = 0
 let private migrationLockNumber = 0
 let private migrationLockParams = Map.singleton 0 (SQL.VInt migrationLockNumber)
@@ -146,6 +141,8 @@ type private BrokenObject =
 type private ValidatedMigration =
     { Layout: Layout
       Migration: MigrationPlan
+      UserDefinedDDL: UserDefinedDDL
+      PgFunctions: SQL.PgFunctions
       JSEngines: RuntimeLocal<OzmaJSEngine>
       Actions: ResolvedActions
       Triggers: OzmaDB.Triggers.Types.ResolvedTriggers
@@ -278,13 +275,19 @@ let instanceIsInitialized (conn: DatabaseTransaction) =
         return stateCount > 0
     }
 
+let private maxPendingEvents = 1000
+
 [<NoEquality; NoComparison>]
 type ContextCacheParams =
     { LoggerFactory: ILoggerFactory
       // Whether to allow automatically marking objects as broken.
       AllowAutoMark: bool
+      MainFieldSearchIndexes: bool
       Preload: HashedPreload
       ConnectionString: string
+      // How long to trust a previously read state version before checking the database again. Verifying it
+      // costs a separate transaction and a round trip on every request; zero disables the trust.
+      VersionCheckInterval: TimeSpan
       EventLogger: EventLogger
       JSHostSettings: JSHostSettings }
 
@@ -329,8 +332,7 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
 
         if not <| obj.ReferenceEquals(entry.Layout, layout) then
             // Should not happen, but never serve a view restricted against a different layout.
-            let appliedDb = applyPermissions layout role compiled.UsedDatabase
-            applyRoleViewExpr layout appliedDb compiled
+            restrictViewToRole layout role compiled
         else
             match entry.Views.TryGetValue roleRef with
             | (true, applied) ->
@@ -340,8 +342,7 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                 OzmaDB.Metrics.roleViewCacheMiss ()
                 // Deliberately not memoizing failures: applying permissions raises when access is
                 // denied, and that check has to run again on the next request.
-                let appliedDb = applyPermissions layout role compiled.UsedDatabase
-                let applied = applyRoleViewExpr layout appliedDb compiled
+                let applied = restrictViewToRole layout role compiled
                 entry.Views.[roleRef] <- applied
                 applied
 
@@ -349,7 +350,15 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
         anonymousViewsCache.Clear()
         anonymousCommandsCache.Clear()
 
-    let currentDatabaseVersion = sprintf "%O %s" assemblyId cacheParams.Preload.Hash
+    // A change of settings which affect the database structure has to run the migration too.
+    let currentDatabaseVersion =
+        let indexesStr =
+            if cacheParams.MainFieldSearchIndexes then
+                " indexes"
+            else
+                ""
+
+        sprintf "%O %s%s" assemblyId cacheParams.Preload.Hash indexesStr
 
     let mutable jsRuntimeParams = noJSRuntimeLimits
 
@@ -497,6 +506,10 @@ for insert into
             let idx = query.IndexOf(marker, StringComparison.Ordinal)
 
             if idx < 0 then
+                logger.LogWarning(
+                    "Can't add lists of user functions and types to admin.schema_form, add admin.user_functions_table and admin.user_types_table manually"
+                )
+
                 query
             else
                 query.Insert(idx, schemaFormInsertionBlock)
@@ -512,35 +525,26 @@ for insert into
         | Some _ -> views
         | None -> Map.add key { AllowBroken = false; Query = query } views
 
-    let upgradeSystemAdminViews (views: SourceUserViews) : SourceUserViews =
+    // Applied after generators, which replace all views of the schema. The result is saved to the database.
+    let upgradeSystemAdminViews (views: GeneratedUserViews) : GeneratedUserViews =
         let adminName = OzmaQLName "admin"
+        let schemaFormName = OzmaQLName "schema_form"
 
         match Map.tryFind adminName views.Schemas with
-        | None -> views
-        | Some adminSchema ->
-            let schemaFormName = OzmaQLName "schema_form"
+        | Some(Ok adminSchema) ->
+            let upgradeSchemaForm (schemaForm: SourceUserView) =
+                { schemaForm with
+                    Query = ensureSchemaFormLists schemaForm.Query }
 
-            let viewsWithTables =
+            let upgradedViews =
                 adminSchema.UserViews
                 |> upsertBuiltinViewIfMissing "user_functions_table" userFunctionsTableQuery
                 |> upsertBuiltinViewIfMissing "user_types_table" userTypesTableQuery
-
-            let upgradedViews =
-                match Map.tryFind schemaFormName viewsWithTables with
-                | None -> viewsWithTables
-                | Some schemaForm ->
-                    let upgradedSchemaForm =
-                        { schemaForm with
-                            Query = ensureSchemaFormLists schemaForm.Query }
-
-                    Map.add schemaFormName upgradedSchemaForm viewsWithTables
-
-            let upgradedSchema =
-                { adminSchema with
-                    UserViews = upgradedViews }
+                |> Map.change schemaFormName (Option.map upgradeSchemaForm)
 
             { views with
-                Schemas = Map.add adminName upgradedSchema views.Schemas }
+                Schemas = Map.add adminName (Ok { UserViews = upgradedViews }) views.Schemas }
+        | _ -> views
 
     let filterUserLayout (layout: Layout) : Layout =
         { Schemas = filterUserSchemas preload layout.Schemas
@@ -678,11 +682,10 @@ for insert into
                     task {
                         try
                             let systemViews = preloadUserViews preload
-                            let! sourceViewsRaw = buildSchemaUserViews transaction.System None cancellationToken
-                            let sourceViewsRaw = upgradeSystemAdminViews sourceViewsRaw
+                            let! sourceViews = buildSchemaUserViews transaction.System None cancellationToken
 
                             let sourceViews =
-                                { Schemas = Map.union systemViews.Schemas sourceViewsRaw.Schemas }: SourceUserViews
+                                { Schemas = Map.union systemViews.Schemas sourceViews.Schemas }: SourceUserViews
 
                             let! sourceModules = buildSchemaModules transaction.System None cancellationToken
                             let modules = resolveModules layout sourceModules true
@@ -716,6 +719,7 @@ for insert into
 
                             let generatedViews =
                                 generateUserViews jsEngine layout mergedTriggers true sourceViews cancellationToken
+                                |> upgradeSystemAdminViews
 
                             let sourceViews = generatedUserViewsSource sourceViews generatedViews
                             let! userViewsUpdate = updateUserViews transaction.System sourceViews cancellationToken
@@ -911,6 +915,7 @@ for insert into
                                 initialMigratePreload
                                     logger
                                     cacheParams.AllowAutoMark
+                                    cacheParams.MainFieldSearchIndexes
                                     preload
                                     transaction
                                     cancellationToken
@@ -944,8 +949,7 @@ for insert into
                         let triggers = resolveTriggers layout false sourceTriggers
                         let mergedTriggers = mergeTriggers layout triggers
 
-                        let! sourceUvsRaw = buildSchemaUserViews transaction.System None cancellationToken
-                        let sourceUvs = upgradeSystemAdminViews sourceUvsRaw
+                        let! sourceUvs = buildSchemaUserViews transaction.System None cancellationToken
 
                         let! sourceAttrs = buildSchemaAttributes transaction.System None cancellationToken
                         let parsedAttrs = parseAttributes false sourceAttrs
@@ -1057,17 +1061,9 @@ for insert into
         }
 
     let mutable cachedState: CachedState option = None
-    // Stopwatch timestamp of the last time the state version was actually read from the database.
+    // Stopwatch timestamp taken right before `cachedState` was last confirmed to be current.
     let mutable lastVersionCheck = 0L
 
-    let openConnection (cancellationToken: CancellationToken) : Task<DatabaseConnection> =
-        task {
-            let connection =
-                new DatabaseConnection(cacheParams.LoggerFactory, cacheParams.ConnectionString)
-
-            do! connection.OpenAsync cancellationToken
-            return connection
-        }
     // Used to detect simultaneous migrations.
     let cachedStateLock = new SemaphoreSlim 1
 
@@ -1096,16 +1092,7 @@ for insert into
 
     let rec getCachedState (cancellationToken: CancellationToken) : Task<DatabaseConnection * CachedState> =
         task {
-            match cachedState with
-            | Some oldState when Stopwatch.GetElapsedTime lastVersionCheck < versionCheckInterval ->
-                // The version was checked recently enough; skip the extra transaction entirely.
-                let! connection = openConnection cancellationToken
-                return (connection, oldState)
-            | _ -> return! getCachedStateChecked cancellationToken
-        }
-
-    and getCachedStateChecked (cancellationToken: CancellationToken) : Task<DatabaseConnection * CachedState> =
-        task {
+            let checkedAt = Stopwatch.GetTimestamp()
             let! (transaction, ret) = openAndGetCurrentVersion cancellationToken
 
             match (cachedState, ret) with
@@ -1144,7 +1131,7 @@ for insert into
 
                     return! getCachedState cancellationToken
                 else
-                    lastVersionCheck <- Stopwatch.GetTimestamp()
+                    lastVersionCheck <- checkedAt
                     do! (transaction :> IAsyncDisposable).DisposeAsync()
                     return (transaction.Connection, oldState)
             | (_, None)
@@ -1165,6 +1152,47 @@ for insert into
                 return! getCachedState cancellationToken
         }
 
+    let readTransactionInfo (transaction: DatabaseTransaction) (cancellationToken: CancellationToken) =
+        task {
+            let! systemInfo =
+                transaction.Connection.Query.ExecuteRowValuesQuery
+                    "SELECT transaction_timestamp(), txid_current()"
+                    Map.empty
+                    cancellationToken
+
+            match systemInfo with
+            | Some [| (tsName, tsTyp, SQL.VDateTime ts); (idName, idTyp, SQL.VBigInt txid) |] ->
+                return (transaction, ts, int txid)
+            | _ -> return failwith "Impossible"
+        }
+
+    // Also runs the first statement of the transaction, which takes its snapshot.
+    let openStateTransaction (cancellationToken: CancellationToken) =
+        task {
+            match cachedState with
+            | Some oldState when Stopwatch.GetElapsedTime lastVersionCheck < cacheParams.VersionCheckInterval ->
+                let! (transaction, transactionTime, transactionId) =
+                    openAndCheckTransaction
+                        cacheParams.LoggerFactory
+                        cacheParams.ConnectionString
+                        IsolationLevel.Serializable
+                        cancellationToken
+                        (fun transaction -> readTransactionInfo transaction cancellationToken)
+
+                return (oldState, transaction, transactionTime, transactionId)
+            | _ ->
+                let! (connection, oldState) = getCachedState cancellationToken
+                let! transaction = DatabaseTransaction.Begin(connection)
+
+                try
+                    let! (_, transactionTime, transactionId) = readTransactionInfo transaction cancellationToken
+                    return (oldState, transaction, transactionTime, transactionId)
+                with e ->
+                    do! (transaction :> IAsyncDisposable).DisposeAsync()
+                    do! (connection :> IAsyncDisposable).DisposeAsync()
+                    return reraise' e
+        }
+
     member this.LoggerFactory = cacheParams.LoggerFactory
     member this.Preload = preload
     member this.EventLogger = cacheParams.EventLogger
@@ -1178,13 +1206,12 @@ for insert into
 
     member this.GetCache(initialCancellationToken: CancellationToken) =
         task {
-            // We get the cached state in a separate transaction to minimize locking.
-            // This can lead to races with database migrations, but it should only lead to
-            // rare errors and no permission issues.
-            let! (connection, oldState) =
-                OzmaDB.Metrics.measureStageTask "state" (fun () -> getCachedState initialCancellationToken)
-
-            let! transaction = DatabaseTransaction.Begin(connection)
+            // We get the cached state in a separate transaction to minimize locking, and trust it for
+            // `VersionCheckInterval`. A migration committed by another replica is therefore noticed by requests
+            // that start at most this much later; until then they can fail on a changed layout and still use the
+            // old permissions. With a zero interval only the gap between the check and `BEGIN` remains.
+            let! (oldState, transaction, transactionTime, transactionId) =
+                OzmaDB.Metrics.measureStageTask "state" (fun () -> openStateTransaction initialCancellationToken)
 
             try
                 let mutable isDisposed = false
@@ -1207,6 +1234,30 @@ for insert into
                 let mutable cancellationToken = initialCancellationToken
                 let mutable commitCancellationToken = initialCancellationToken
                 let mutable hasExternalEffects = false
+                let pendingEvents = System.Collections.Generic.List<EventEntry>()
+
+                let flushEvents () =
+                    for event in pendingEvents do
+                        cacheParams.EventLogger.WriteEvent(cacheParams.ConnectionString, event)
+
+                    pendingEvents.Clear()
+
+                // `oldState` may be stale, and DDL must not be planned from it then. `FOR UPDATE` also raises a
+                // serialization error if the version was changed after our snapshot; either way the whole request
+                // is retried with the new state.
+                let checkStateIsCurrent () =
+                    task {
+                        lastVersionCheck <- 0L
+
+                        match!
+                            transaction.Connection.Query.ExecuteValueQuery
+                                "SELECT value FROM public.state WHERE name = @0 FOR UPDATE"
+                                (Map.singleton 0 (SQL.VString versionField))
+                                cancellationToken
+                        with
+                        | Some(_, _, SQL.VString version) when version = string oldState.Version -> ()
+                        | _ -> raise <| ConcurrentUpdateException("Database was migrated by another instance")
+                    }
 
                 let acquireMigrationLock () =
                     task {
@@ -1219,6 +1270,8 @@ for insert into
                         | None -> failwith "Impossible"
                         | Some(lockName, lockRet, SQL.VBool true) -> ()
                         | _ -> raise <| ContextException(GEMigrationConflict)
+
+                        do! checkStateIsCurrent ()
                     }
 
                 let validateMigration (mode: MigrationMode) : Task<ValidatedMigration> =
@@ -1275,7 +1328,9 @@ for insert into
 
                         let layout =
                             try
-                                resolveLayout allowBroken sourceLayout
+                                let layout = resolveLayout allowBroken sourceLayout
+                                checkSaveRestoredArrays layout
+                                layout
                             with :? ResolveLayoutException as e when e.IsUserException ->
                                 raise
                                 <| ContextException(GEMigration("Failed to resolve layout: " + fullUserMessage e), e)
@@ -1283,32 +1338,31 @@ for insert into
                         if markBroken then
                             do! checkBrokenLayout logger true preload transaction layout cancellationToken
 
+                        let! userDefinedDDL =
+                            task {
+                                try
+                                    return! loadUserDefinedDDL transaction cancellationToken
+                                with e ->
+                                    return
+                                        raise
+                                        <| ContextException(
+                                            GEMigration(
+                                                "Failed to load user-defined DDL registry: " + fullUserMessage e
+                                            ),
+                                            e
+                                        )
+                            }
+
                         // Apply user-defined DDL prelude before migration so dependent schema operations can succeed.
+                        // It may itself depend on the migration, so failures only matter after it.
                         if executeDDL then
-                            try
-                                do! applyUserDefinedDDL transaction cancellationToken
-                            with e ->
-                                raise
-                                <| ContextException(
-                                    GEMigration(
-                                        "Failed to apply user-defined DDL (pre-migration): " + fullUserMessage e
-                                    ),
-                                    e
-                                )
+                            do! tryApplyUserDefinedDDL logger transaction userDefinedDDL cancellationToken
 
                         // Actually migrate.
                         let (newAssertions, wantedLayoutMeta) =
-                            buildFullLayoutMeta layout (filterUserLayout layout)
+                            buildFullLayoutMeta cacheParams.MainFieldSearchIndexes layout (filterUserLayout layout)
 
-                        let! protectedFunctions =
-                            try
-                                getProtectedUserFunctions transaction cancellationToken
-                            with e ->
-                                raise
-                                <| ContextException(
-                                    GEMigration("Failed to load user-defined function registry: " + fullUserMessage e),
-                                    e
-                                )
+                        let protectedFunctions = getProtectedUserFunctions userDefinedDDL
 
                         let migration =
                             planDatabaseMigration oldState.Context.UserMeta wantedLayoutMeta
@@ -1328,7 +1382,7 @@ for insert into
 
                             // Re-apply user-defined registry after migration to keep DDL in sync.
                             try
-                                do! applyUserDefinedDDL transaction cancellationToken
+                                do! applyUserDefinedDDL transaction userDefinedDDL cancellationToken
                             with e ->
                                 raise
                                 <| ContextException(
@@ -1422,15 +1476,9 @@ for insert into
                         if markBroken then
                             do! checkBrokenTriggers logger true preload transaction preparedTriggers cancellationToken
 
-                        let! sourceUserViewsRaw = buildSchemaUserViews transaction.System None cancellationToken
-                        let sourceUserViews = upgradeSystemAdminViews sourceUserViewsRaw
+                        let! sourceUserViews = buildSchemaUserViews transaction.System None cancellationToken
 
-                        let currentSystemViews = filterSystemViews sourceUserViews
-
-                        let expectedSystemViews =
-                            oldState.Context.SystemViews |> upgradeSystemAdminViews |> filterSystemViews
-
-                        if currentSystemViews <> expectedSystemViews then
+                        if filterSystemViews sourceUserViews <> oldState.Context.SystemViews then
                             raise <| ContextException(GEMigration("Cannot modify preloaded user views"))
 
                         logger.LogInformation("Updating generated user views")
@@ -1444,6 +1492,7 @@ for insert into
                                     allowBroken
                                     sourceUserViews
                                     cancellationToken
+                                |> upgradeSystemAdminViews
                             with :? UserViewGenerateException as e ->
                                 raise
                                 <| ContextException(
@@ -1583,6 +1632,8 @@ for insert into
                         return
                             ({ Layout = layout
                                Migration = migration
+                               UserDefinedDDL = userDefinedDDL
+                               PgFunctions = pgFunctions
                                JSEngines = jsEngines
                                Actions = actions
                                Triggers = triggers
@@ -1635,8 +1686,6 @@ for insert into
                                             ignore <| setters.SetProperty((fun x -> x.Value), string newVersion)),
                                         cancellationToken
                                     )
-
-                            let! pgFunctions = loadPgFunctions transaction cancellationToken
 
                             try
                                 let! _ = transaction.Commit(cancellationToken)
@@ -1705,7 +1754,7 @@ for insert into
                                   Domains = domains
                                   SystemViews = filterSystemViews sourceUserViews
                                   UserMeta = wantedUserMeta
-                                  PgFunctions = pgFunctions }
+                                  PgFunctions = validated.PgFunctions }
 
                             clearCaches ()
 
@@ -1755,13 +1804,25 @@ for insert into
                                 return ret
                             }
 
-                        let! ret = anonymousViewsIndex.GetItem(query, ItemCreator(createNew))
+                        let isMiss = ref false
+
+                        let createCached query =
+                            isMiss.Value <- true
+                            createNew query
+
+                        let! ret = anonymousViewsIndex.GetItem(query, ItemCreator(createCached))
+
+                        if isMiss.Value then
+                            OzmaDB.Metrics.anonymousViewCacheMiss ()
+                        else
+                            OzmaDB.Metrics.anonymousViewCacheHit ()
 
                         if not isPrivileged && ret.UserView.UserView.Resolved.Privileged then
-                            // Just to throw the exception properly.
-                            createNew query |> ignore
-
-                        return ret.UserView
+                            // Throws the exception with a proper explanation.
+                            let! unprivileged = createNew query
+                            return unprivileged.UserView
+                        else
+                            return ret.UserView
                     }
 
                 let getAnonymousCommand (isPrivileged: bool) (query: string) : Task<CompiledCommandExpr> =
@@ -1782,10 +1843,11 @@ for insert into
                         let! ret = anonymousCommandsIndex.GetItem(query, ItemCreator(createNew))
 
                         if not isPrivileged && ret.Privileged then
-                            // Just to throw the exception properly.
-                            createNew query |> ignore
-
-                        return ret.Command
+                            // Throws the exception with a proper explanation.
+                            let! unprivileged = createNew query
+                            return unprivileged.Command
+                        else
+                            return ret.Command
                     }
 
 
@@ -1826,10 +1888,9 @@ for insert into
                             task {
                                 do! acquireMigrationLock ()
                                 let! validated = validateMigration (MMDryRun mode)
-                                let! userDDL = userDefinedDDLStatements transaction cancellationToken
 
                                 let ddl =
-                                    userDDL
+                                    userDefinedDDLStatements validated.UserDefinedDDL
                                     @ (validated.Migration |> Seq.map (fun op -> op.ToSQLString()) |> Seq.toList)
 
                                 let brokenErrors =
@@ -1940,17 +2001,6 @@ for insert into
                          ignore <| jsEngine.Force()
                          oldState.Context.TriggerScripts.GetValue runtime.Value)
 
-                let! systemInfo =
-                    transaction.Connection.Query.ExecuteRowValuesQuery
-                        "SELECT transaction_timestamp(), txid_current()"
-                        Map.empty
-                        cancellationToken
-
-                let (transactionTime, transactionId) =
-                    match systemInfo with
-                    | Some [| (tsName, tsTyp, SQL.VDateTime ts); (idName, idTyp, SQL.VBigInt txid) |] -> (ts, int txid)
-                    | _ -> failwith "Impossible"
-
                 return
                     { new IContext with
                         member this.Transaction = transaction
@@ -2002,7 +2052,13 @@ for insert into
                             resolveAnonymousView isPrivileged homeSchema query
 
                         member this.WriteEvent event =
-                            cacheParams.EventLogger.WriteEvent(cacheParams.ConnectionString, event)
+                            pendingEvents.Add(event)
+
+                            // Bounds the memory used by a long job.
+                            if pendingEvents.Count >= maxPendingEvents then
+                                flushEvents ()
+
+                        member this.DiscardEvents() = pendingEvents.Clear()
 
                         member this.SetAPI api = setAPI api
 
@@ -2014,6 +2070,8 @@ for insert into
 
                         member this.Dispose() =
                             if not isDisposed then
+                                flushEvents ()
+
                                 if jsEngine.IsValueCreated then
                                     jsEngine.Value.ResetAPI()
 
@@ -2027,6 +2085,8 @@ for insert into
                         member this.DisposeAsync() =
                             task {
                                 if not isDisposed then
+                                    flushEvents ()
+
                                     if jsEngine.IsValueCreated then
                                         jsEngine.Value.ResetAPI()
 

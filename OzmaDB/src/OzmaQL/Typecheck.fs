@@ -22,10 +22,6 @@ let private optionTypeToString: ResolvedFieldType option -> string =
     | Some t -> string t
     | None -> "<unknown>"
 
-let private requestLinesNumberFunction = OzmaQLName "request_lines_number"
-let private currentThemeFunction = OzmaQLName "current_theme"
-let private nowFunction = OzmaQLName "now"
-
 type FunctionRepr =
     | FRFunction of SQL.SQLName
     | FRSpecial of SQL.SpecialFunction
@@ -68,11 +64,6 @@ let allowedFunctions: Map<FunctionName, FunctionRepr> =
 let allowedWindowFunctions: Map<FunctionName, SQL.SQLName> =
     Map.ofList [ (OzmaQLName "row_number", SQL.SQLName "row_number") ]
 
-// Whitelist of functions that can appear in FROM as table functions.
-// Currently we support single-column table functions.
-let allowedTableFunctions: Map<FunctionName, SQL.SQLName> =
-    Map.ofList [ (OzmaQLName "generate_series", SQL.SQLName "generate_series") ]
-
 let private checkAllowedFunctions () =
     let normalAllowed =
         allowedFunctions
@@ -92,53 +83,22 @@ let private tryCheckKnownSqlFunction
     (sqlName: SQL.SQLName)
     (args: (ResolvedFieldType option) seq)
     : ResolvedFieldType option =
-    match Map.tryFind sqlName SQL.sqlKnownFunctions with
-    | None -> None
-    | Some overloads ->
+    // Arguments of other functions can't always be typechecked.
+    if Map.containsKey sqlName SQL.sqlKnownFunctions then
         let sqlArgs = args |> Seq.map (Option.map compileFieldType) |> Seq.toArray
 
-        match SQL.findFunctionOverloads overloads sqlArgs with
-        | None -> None
-        | Some(_, ret) -> Some <| decompileFieldType ret
+        SQL.tryFunctionReturnType SQL.sqlKnownFunctions sqlName sqlArgs
+        |> Option.map decompileFieldType
+    else
+        None
 
-let private tryCheckPgCatalogFunction
-    (pgFunctions: Map<SQL.SQLName, SQL.FunctionSignaturesMap>)
-    (sqlName: SQL.SQLName)
-    (args: (ResolvedFieldType option) seq)
-    : ResolvedFieldType option =
-    match Map.tryFind sqlName pgFunctions with
-    | None -> None
-    | Some overloads ->
-        let sqlArgs = args |> Seq.map (Option.map compileFieldType) |> Seq.toArray
-
-        match SQL.findFunctionOverloads overloads sqlArgs with
-        | None -> None
-        | Some(_, ret) -> Some <| decompileFieldType ret
-
-let private checkFunc
-    (pgFunctions: Map<SQL.SQLName, SQL.FunctionSignaturesMap>)
-    (name: FunctionName)
-    (args: (ResolvedFieldType option) seq)
-    : ResolvedFieldType option =
+let private checkFunc (name: FunctionName) (args: (ResolvedFieldType option) seq) : ResolvedFieldType option =
     try
         if name = requestLinesNumberFunction then
-            let argsArr = args |> Seq.toArray
-
-            match argsArr with
-            | [||] -> Some <| FTScalar SFTInt
-            | _ -> raisef ViewTypecheckException "request_lines_number() expects no arguments"
-        else if name = currentThemeFunction then
-            let argsArr = args |> Seq.toArray
-
-            match argsArr with
-            | [||] -> Some <| FTScalar SFTString
-            | _ -> raisef ViewTypecheckException "current_theme() expects no arguments"
-        else if name = nowFunction then
-            let argsArr = args |> Seq.toArray
-
-            match argsArr with
-            | [||] -> Some <| FTScalar SFTDateTime
-            | _ -> raisef ViewTypecheckException "now() expects no arguments"
+            if Seq.isEmpty args then
+                Some <| FTScalar SFTInt
+            else
+                raisef ViewTypecheckException "request_lines_number() expects no arguments"
         else
             match Map.tryFind name allowedFunctions with
             | Some(FRFunction name) ->
@@ -167,12 +127,7 @@ let private checkFunc
                 match unionTypes args with
                 | Some ret -> Some ret
                 | None -> raisef ViewTypecheckException "Cannot unify values of different types"
-            | None ->
-                let sqlName = SQL.SQLName <| string name
-
-                match tryCheckKnownSqlFunction sqlName args with
-                | Some ret -> Some ret
-                | None -> tryCheckPgCatalogFunction pgFunctions sqlName args
+            | None -> tryCheckKnownSqlFunction (SQL.SQLName <| string name) args
     with e ->
         raisefWithInner
             ViewTypecheckException
@@ -188,14 +143,10 @@ let private checkWindowFunc (name: FunctionName) (args: (ResolvedFieldType optio
             | Some mapped -> mapped
             | None -> SQL.SQLName <| string name
 
-        match Map.tryFind sqlName SQL.sqlKnownFunctions with
-        | None -> None
-        | Some overloads ->
-            let sqlArgs = args |> Seq.map (Option.map compileFieldType) |> Seq.toArray
-
-            match SQL.findFunctionOverloads overloads sqlArgs with
-            | None -> raisef ViewTypecheckException "Couldn't deduce window function overload"
-            | Some(_, ret) -> Some <| decompileFieldType ret
+        match tryCheckKnownSqlFunction sqlName args with
+        | None when Map.containsKey sqlName SQL.sqlKnownFunctions ->
+            raisef ViewTypecheckException "Couldn't deduce window function overload"
+        | ret -> ret
     with e ->
         raisefWithInner
             ViewTypecheckException
@@ -237,7 +188,7 @@ let resolvedRefType (layout: ILayoutBits) (linked: LinkedBoundFieldRef) : Resolv
         let field = entity.FindField lastField.Name |> Option.get
         Some <| resolvedFieldType field.Field
 
-type private Typechecker(layout: ILayoutBits, pgFunctions: Map<SQL.SQLName, SQL.FunctionSignaturesMap>) =
+type private Typechecker(layout: ILayoutBits) =
     let rec typecheckBinaryLogical (a: ResolvedFieldExpr) (b: ResolvedFieldExpr) : ResolvedFieldType =
         let ta = typecheckFieldExpr a
 
@@ -391,16 +342,10 @@ type private Typechecker(layout: ILayoutBits, pgFunctions: Map<SQL.SQLName, SQL.
             Some <| FTScalar SFTJson
         | FEFunc(name, args) ->
             let argTypes = Seq.map typecheckFieldExpr args
-            checkFunc pgFunctions name argTypes
+            checkFunc name argTypes
         | FEWindowFunc(name, args, window) ->
-            Array.iter (typecheckFieldExpr >> ignore) args
-            Array.iter (typecheckFieldExpr >> ignore) window.PartitionBy
-
-            Array.iter
-                (fun (ord: WindowOrderColumn<EntityRef, LinkedBoundFieldRef>) -> typecheckFieldExpr ord.Expr |> ignore)
-                window.OrderBy
-
-            let argTypes = Seq.map typecheckFieldExpr args
+            iterWindowClause (typecheckFieldExpr >> ignore) window
+            let argTypes = Array.map typecheckFieldExpr args
             checkWindowFunc name argTypes
         | FEAggFunc(name, args, filter) -> raisef ViewTypecheckException "Not implemented"
         | FESubquery query -> raisef ViewTypecheckException "Not implemented"
@@ -411,13 +356,5 @@ type private Typechecker(layout: ILayoutBits, pgFunctions: Map<SQL.SQLName, SQL.
     member this.TypecheckFieldExpr expr = typecheckFieldExpr expr
 
 let typecheckFieldExpr (layout: ILayoutBits) (expr: ResolvedFieldExpr) : ResolvedFieldType option =
-    let resolver = Typechecker(layout, Map.empty)
-    resolver.TypecheckFieldExpr expr
-
-let typecheckFieldExprWithPgFunctions
-    (layout: ILayoutBits)
-    (pgFunctions: Map<SQL.SQLName, SQL.FunctionSignaturesMap>)
-    (expr: ResolvedFieldExpr)
-    : ResolvedFieldType option =
-    let resolver = Typechecker(layout, pgFunctions)
+    let resolver = Typechecker(layout)
     resolver.TypecheckFieldExpr expr

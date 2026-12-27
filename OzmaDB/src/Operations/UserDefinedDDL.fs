@@ -5,6 +5,7 @@ open System.Linq
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.EntityFrameworkCore
+open Microsoft.Extensions.Logging
 open Npgsql
 
 open OzmaDB.OzmaUtils
@@ -26,14 +27,25 @@ let private isDuplicateDdlError (e: exn) =
     | :? QueryExecutionException as qe ->
         match qe.InnerException with
         | :? PostgresException as pe ->
-            // User-defined DDL is executed both pre- and post-migration.
-            // Non-idempotent statements like "create type" can fail during the post phase.
-            // Treat "already exists"/duplicate-object errors as benign so registry writes stay stable.
+            // User-defined DDL is executed on every migration, so statements like "create type" fail
+            // on later runs. That's benign unless the statement was changed, so only warn about it.
             pe.SqlState = "42710" // duplicate_object
             || pe.SqlState = "42P07" // duplicate_table (defensive)
             || pe.SqlState = "42723" // duplicate_function
         | _ -> false
     | _ -> false
+
+// DDL has to be idempotent, like `create or replace function`: it is executed on every migration.
+type UserDefinedStatement =
+    { Kind: string
+      Schema: string
+      Name: string
+      Signature: string
+      DDL: string }
+
+type UserDefinedDDL =
+    { Types: UserDefinedStatement[]
+      Functions: UserDefinedStatement[] }
 
 let private registryTablesExist (transaction: DatabaseTransaction) (cancellationToken: CancellationToken) : Task<bool> =
     task {
@@ -48,146 +60,147 @@ let private registryTablesExist (transaction: DatabaseTransaction) (cancellation
         | _ -> return false
     }
 
-let private loadUserTypes (transaction: DatabaseTransaction) (cancellationToken: CancellationToken) =
+let loadUserDefinedDDL
+    (transaction: DatabaseTransaction)
+    (cancellationToken: CancellationToken)
+    : Task<UserDefinedDDL> =
     task {
+        let empty = { Types = [||]; Functions = [||] }
+
         try
             let! exists = registryTablesExist transaction cancellationToken
 
             if not exists then
-                return [||]
+                return empty
             else
-                let! rows =
+                let! types =
                     transaction.System.UserTypes
                         .Where(fun t -> t.Enabled)
                         .OrderBy(fun t -> t.Priority)
                         .ThenBy(fun t -> t.Schema.Name)
                         .ThenBy(fun t -> t.Name)
-                        .Select(fun t -> struct (t.Schema.Name, t.Name, t.Priority, t.Ddl))
+                        .Select(fun t -> struct (t.Schema.Name, t.Name, t.Ddl))
                         .ToArrayAsync(cancellationToken)
 
-                return rows
-        with e when registryMissing e ->
-            return [||]
-    }
-
-let private loadUserFunctions (transaction: DatabaseTransaction) (cancellationToken: CancellationToken) =
-    task {
-        try
-            let! exists = registryTablesExist transaction cancellationToken
-
-            if not exists then
-                return [||]
-            else
-                let! rows =
+                let! functions =
                     transaction.System.UserFunctions
                         .Where(fun f -> f.Enabled)
                         .OrderBy(fun f -> f.Priority)
                         .ThenBy(fun f -> f.Schema.Name)
                         .ThenBy(fun f -> f.Name)
                         .ThenBy(fun f -> f.Signature)
-                        .Select(fun f -> struct (f.Schema.Name, f.Name, f.Signature, f.Priority, f.Ddl))
+                        .Select(fun f -> struct (f.Schema.Name, f.Name, f.Signature, f.Ddl))
                         .ToArrayAsync(cancellationToken)
 
-                return rows
+                let makeType struct (schemaName, name, ddl) =
+                    { Kind = "type"
+                      Schema = schemaName
+                      Name = name
+                      Signature = ""
+                      DDL = ddl }
+
+                let makeFunction struct (schemaName, name, signature, ddl) =
+                    { Kind = "function"
+                      Schema = schemaName
+                      Name = name
+                      Signature = signature
+                      DDL = ddl }
+
+                return
+                    { Types = Array.map makeType types
+                      Functions = Array.map makeFunction functions }
         with e when registryMissing e ->
-            return [||]
+            return empty
     }
 
-let getProtectedUserFunctions
+let getProtectedUserFunctions (ddl: UserDefinedDDL) : Set<SQL.SchemaObject> =
+    ddl.Functions
+    |> Seq.map (fun func ->
+        { Schema = Some <| SQL.SQLName func.Schema
+          Name = SQL.SQLName func.Name }
+        : SQL.SchemaObject)
+    |> Set.ofSeq
+
+let private applyStatements
     (transaction: DatabaseTransaction)
+    (ddl: UserDefinedDDL)
     (cancellationToken: CancellationToken)
-    : Task<Set<SQL.SchemaObject>> =
+    (onError: UserDefinedStatement -> exn -> unit)
+    : Task =
     task {
-        let! functions = loadUserFunctions transaction cancellationToken
+        let execute sql =
+            transaction.Connection.Query.ExecuteNonQuery sql Map.empty cancellationToken
 
-        return
-            functions
-            |> Seq.map (fun entry ->
-                let struct (schemaName, functionName, _, _, _) = entry
+        for statement in Seq.append ddl.Types ddl.Functions do
+            let! _ = execute "savepoint __udfddl"
 
-                let objRef: SQL.SchemaObject =
-                    { Schema = Some <| SQL.SQLName schemaName
-                      Name = SQL.SQLName functionName }
+            let! result =
+                task {
+                    try
+                        let! _ = execute statement.DDL
+                        return None
+                    with e ->
+                        return Some e
+                }
 
-                objRef)
-            |> Set.ofSeq
+            match result with
+            | None -> ()
+            | Some e ->
+                // Any SQL error marks the whole tx aborted; rollback to savepoint restores it.
+                let! _ = execute "rollback to savepoint __udfddl"
+                onError statement e
+
+            let! _ = execute "release savepoint __udfddl"
+            ()
     }
 
-let applyUserDefinedDDL (transaction: DatabaseTransaction) (cancellationToken: CancellationToken) : Task =
-    task {
-        let! userTypes = loadUserTypes transaction cancellationToken
-        let! userFunctions = loadUserFunctions transaction cancellationToken
+// Duplicates were already reported before the migration.
+let applyUserDefinedDDL
+    (transaction: DatabaseTransaction)
+    (ddl: UserDefinedDDL)
+    (cancellationToken: CancellationToken)
+    : Task =
+    applyStatements transaction ddl cancellationToken
+    <| fun statement e ->
+        if not (isDuplicateDdlError e) then
+            raisefWithInner
+                Exception
+                e
+                "Failed to apply user %s %s.%s%s"
+                statement.Kind
+                statement.Schema
+                statement.Name
+                statement.Signature
 
-        let execWithSavepoint (savepointName: string) (ddl: string) =
-            task {
-                let savepointSql = sprintf "savepoint %s" savepointName
-                let rollbackSql = sprintf "rollback to savepoint %s" savepointName
-                let releaseSql = sprintf "release savepoint %s" savepointName
-
-                let! _ = transaction.Connection.Query.ExecuteNonQuery savepointSql Map.empty cancellationToken
-
-                try
-                    let! _ = transaction.Connection.Query.ExecuteNonQuery ddl Map.empty cancellationToken
-                    let! _ = transaction.Connection.Query.ExecuteNonQuery releaseSql Map.empty cancellationToken
-                    ()
-                with e ->
-                    // Any SQL error marks the whole tx aborted; rollback to savepoint restores it.
-                    let! _ = transaction.Connection.Query.ExecuteNonQuery rollbackSql Map.empty cancellationToken
-                    let! _ = transaction.Connection.Query.ExecuteNonQuery releaseSql Map.empty cancellationToken
-                    return raise e
-            }
-
-        for i, entry in Seq.indexed userTypes do
-            let struct (schemaName, typeName, _, ddl) = entry
-            let savepointName = sprintf "__udfddl_type_%d" i
-
-            try
-                do! execWithSavepoint savepointName ddl
-            with e ->
-                if isDuplicateDdlError e then
-                    ()
-                else
-                    raisefWithInner Exception e "Failed to apply user type %s.%s" schemaName typeName
-
-        for i, entry in Seq.indexed userFunctions do
-            let struct (schemaName, functionName, signature, _, ddl) = entry
-            let savepointName = sprintf "__udfddl_func_%d" i
-
-            try
-                do! execWithSavepoint savepointName ddl
-            with e ->
-                if isDuplicateDdlError e then
-                    ()
-                else
-                    raisefWithInner
-                        Exception
-                        e
-                        "Failed to apply user function %s.%s%s"
-                        schemaName
-                        functionName
-                        signature
-    }
+// Applies what is possible before the migration. The rest may depend on entities it creates.
+let tryApplyUserDefinedDDL
+    (logger: ILogger)
+    (transaction: DatabaseTransaction)
+    (ddl: UserDefinedDDL)
+    (cancellationToken: CancellationToken)
+    : Task =
+    applyStatements transaction ddl cancellationToken
+    <| fun statement e ->
+        if isDuplicateDdlError e then
+            logger.LogWarning(
+                "User {kind} {schema}.{name}{signature} already exists and its DDL can't replace it, so changes in the DDL are not applied",
+                statement.Kind,
+                statement.Schema,
+                statement.Name,
+                statement.Signature
+            )
+        else
+            logger.LogInformation(
+                e,
+                "User {kind} {schema}.{name}{signature} can't be applied before the migration",
+                statement.Kind,
+                statement.Schema,
+                statement.Name,
+                statement.Signature
+            )
 
 // Statements `applyUserDefinedDDL` would execute, in the same order.
-let userDefinedDDLStatements
-    (transaction: DatabaseTransaction)
-    (cancellationToken: CancellationToken)
-    : Task<string list> =
-    task {
-        let! userTypes = loadUserTypes transaction cancellationToken
-        let! userFunctions = loadUserFunctions transaction cancellationToken
-
-        let typeStatements =
-            userTypes
-            |> Seq.map (fun entry ->
-                let struct (_, _, _, ddl) = entry
-                ddl)
-
-        let functionStatements =
-            userFunctions
-            |> Seq.map (fun entry ->
-                let struct (_, _, _, _, ddl) = entry
-                ddl)
-
-        return Seq.append typeStatements functionStatements |> Seq.toList
-    }
+let userDefinedDDLStatements (ddl: UserDefinedDDL) : string list =
+    Seq.append ddl.Types ddl.Functions
+    |> Seq.map (fun statement -> statement.DDL)
+    |> Seq.toList

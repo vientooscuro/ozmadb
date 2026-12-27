@@ -8,6 +8,7 @@ open Microsoft.EntityFrameworkCore
 
 open OzmaDB.OzmaUtils
 open OzmaDB.Exception
+open OzmaDB.Layout.Types
 open OzmaDB.OzmaQL.AST
 open OzmaDB.OzmaQL.Arguments
 open OzmaDB.OzmaQL.Compile
@@ -46,14 +47,6 @@ let private userViewComments
 
     String.concat "" [ sourceStr; roleStr ]
 
-// Same semantics as `getReadRole`, but keeps the role reference around so that the restricted
-// view can be memoized per role.
-let private getReadRoleWithRef =
-    function
-    | RTRoot -> None
-    | RTRole role when role.CanRead -> None
-    | RTRole role -> role.Role |> Option.map (fun r -> (role.Ref, r))
-
 // Restricting a view to a role rewrites the whole query AST, so go through the context cache
 // whenever we have a role reference to key it on.
 let private applyReadRole (ctx: IContext) (roleType: RoleType) (compiled: CompiledViewExpr) =
@@ -62,9 +55,7 @@ let private applyReadRole (ctx: IContext) (roleType: RoleType) (compiled: Compil
         match getReadRoleWithRef roleType with
         | None -> compiled
         | Some(Some roleRef, role) -> ctx.GetRoleView compiled roleRef role
-        | Some(None, role) ->
-            let appliedDb = applyPermissions ctx.Layout role compiled.UsedDatabase
-            applyRoleViewExpr ctx.Layout appliedDb compiled
+        | Some(None, role) -> restrictViewToRole ctx.Layout role compiled
 
 let private removeColumnAttributes (col: UserViewColumn) =
     { col with
@@ -85,6 +76,29 @@ let private applyFlags (flags: UserViewFlags) (view: PrefetchedUserView) =
             view
 
     view
+
+let private applyChunk
+    (layout: Layout)
+    (chunk: ResolvedQueryChunk)
+    (compiled: CompiledViewExpr)
+    : ArgumentValuesMap * CompiledViewExpr =
+    let (extraLocalArgs, compiled) =
+        if
+            Option.isSome compiled.RequestLinesNumberPlaceholderId
+            && not compiled.DeferRequestLinesNumber
+        then
+            let (extraLocalArgs, query, baseQuery) =
+                queryExprChunkWithRequestLinesBase layout chunk compiled.Query
+
+            (extraLocalArgs,
+             { compiled with
+                 Query = query
+                 RequestLinesNumberBaseExpression = Some baseQuery.Expression })
+        else
+            let (extraLocalArgs, query) = queryExprChunk layout chunk compiled.Query
+            (extraLocalArgs, { compiled with Query = query })
+
+    (Map.mapKeys PLocal extraLocalArgs, compiled)
 
 type UserViewsAPI(api: IOzmaDBAPI) =
     let rctx = api.Request
@@ -205,24 +219,7 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                             let chunk = Option.defaultValue emptySourceQueryChunk req.Chunk
                             let resolvedChunk = resolveViewExprChunk ctx.Layout compiled chunk
 
-                            let (extraLocalArgs, query, baseQuery) =
-                                if Option.isSome compiled.RequestLinesNumberPlaceholderId then
-                                    queryExprChunkWithRequestLinesBase ctx.Layout resolvedChunk compiled.Query
-                                else
-                                    let (extraLocalArgs, query) = queryExprChunk ctx.Layout resolvedChunk compiled.Query
-
-                                    (extraLocalArgs, query, query)
-
-                            let extraArgValues = Map.mapKeys PLocal extraLocalArgs
-
-                            let compiled =
-                                { compiled with
-                                    Query = query
-                                    RequestLinesNumberBaseExpression =
-                                        if Option.isSome compiled.RequestLinesNumberPlaceholderId then
-                                            Some baseQuery.Expression
-                                        else
-                                            None }
+                            let (extraArgValues, compiled) = applyChunk ctx.Layout resolvedChunk compiled
 
                             let maybeArgs =
                                 Option.map
@@ -275,34 +272,13 @@ type UserViewsAPI(api: IOzmaDBAPI) =
 
                         // Counting all matching rows requires running the query without a limit, which
                         // roughly doubles the cost. Clients that render the count lazily ask us to skip it.
-                        let deferRequestLinesNumber =
-                            flags.DeferRequestLinesNumber
-                            && Option.isSome compiled.RequestLinesNumberPlaceholderId
-
-                        let (extraLocalArgs, query, baseQuery) =
-                            if
-                                Option.isSome compiled.RequestLinesNumberPlaceholderId
-                                && not deferRequestLinesNumber
-                            then
-                                queryExprChunkWithRequestLinesBase ctx.Layout resolvedChunk compiled.Query
-                            else
-                                let (extraLocalArgs, query) = queryExprChunk ctx.Layout resolvedChunk compiled.Query
-                                (extraLocalArgs, query, query)
-
-                        let extraArgValues = Map.mapKeys PLocal extraLocalArgs
-
                         let compiled =
                             { compiled with
-                                Query = query
-                                DeferRequestLinesNumber = deferRequestLinesNumber
-                                RequestLinesNumberBaseExpression =
-                                    if
-                                        Option.isSome compiled.RequestLinesNumberPlaceholderId
-                                        && not deferRequestLinesNumber
-                                    then
-                                        Some baseQuery.Expression
-                                    else
-                                        None }
+                                DeferRequestLinesNumber =
+                                    flags.DeferRequestLinesNumber
+                                    && Option.isSome compiled.RequestLinesNumberPlaceholderId }
+
+                        let (extraArgValues, compiled) = applyChunk ctx.Layout resolvedChunk compiled
 
                         let arguments =
                             convertQueryArguments rctx.GlobalArguments extraArgValues req.Args compiled.Query.Arguments
@@ -342,7 +318,7 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                             Ok
                                 { Info = uv.Info
                                   Result = res
-                                  DeferredRequestLinesNumber = deferRequestLinesNumber }
+                                  DeferredRequestLinesNumber = compiled.DeferRequestLinesNumber }
                     with
                     | :? ChunkException as e when e.IsUserException ->
                         logger.LogError(e, "Failed to parse chunk for user view {uv}", req.Source)

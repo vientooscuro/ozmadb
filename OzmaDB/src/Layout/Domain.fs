@@ -388,10 +388,12 @@ type private DomainsBuilder(layout: Layout) =
         (field: ResolvedColumnField)
         : FieldDomain option =
         match field.FieldType with
-        // An array of references picks its values from the same rows as a single one,
-        // so the domain is built the same way.
-        | FTScalar(SFTReference(refEntityRef, opts))
-        | FTArray(SFTReference(refEntityRef, opts)) -> Some <| buildReferenceFieldDomain entity fieldRef refEntityRef
+        | FTScalar(SFTReference(refEntityRef, opts)) -> Some <| buildReferenceFieldDomain entity fieldRef refEntityRef
+        // Checks on an array constrain it as a whole, so they can't be rewritten to filter single referenced rows.
+        | FTArray(SFTReference(refEntityRef, opts)) ->
+            Some
+                { Generic = buildFullSelect refEntityRef
+                  RowSpecific = None }
         // We can also potentially make domains for enums and booleans.
         | _ -> None
 
