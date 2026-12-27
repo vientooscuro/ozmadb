@@ -65,6 +65,8 @@
       "maxAttempts": 100
     },
     "outboxWorker": {
+      "callbackMaxRunTime": "00:10:00",
+      "shutdownGracePeriod": "00:00:20",
       "maxParallelInstances": 16,
       "maxIdlePollDelayMs": 5000,
       "pollDelayMs": 1000,

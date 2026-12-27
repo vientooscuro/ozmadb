@@ -40,11 +40,11 @@ A failed job is rolled back and started again after 5 seconds, then 10, and so o
 
 `OzmaDB.enqueueHttpRequest` saves a request in the current transaction, and the worker sends it after commit. The outcome is saved separately from the delivery, so conflicts with other transactions do not repeat a request.
 
-Delivery is still at-least-once: if OzmaDB is killed after the request is sent and before the outcome is saved, the request is sent again. Pass an idempotency key if the receiver supports it. During a normal shutdown OzmaDB finishes the current request first, so give it at least `OzmaDB:JavaScript:Http:MaxTimeoutMs` to stop.
+Delivery is still at-least-once: if OzmaDB is killed after the request is sent and before the outcome is saved, the request is sent again. Pass an idempotency key if the receiver supports it. During a normal shutdown OzmaDB finishes the current request first, so give it at least 30 seconds to stop (`docker stop` waits only 10 by default).
 
 A request that fails, or gets any status except 2xx, is sent again, whatever its method is. By default there are up to 5 retries (`maxRetries` in the call, `OzmaDB:JavaScript:Outbox:MaxRetries` in the config), and the delay grows from 5 seconds to 5 minutes. Pass `maxRetries: 0` for a request that must not be repeated after a timeout or an error.
 
-The action from `onResponse` runs in its own transaction after the last attempt. If it fails, its changes are rolled back and the error is saved to `callback_error`. It is started again only after a conflict with another transaction, and only if it has not sent unsafe HTTP requests. If OzmaDB is killed before the action finishes, `callback_completed_at` stays empty.
+The action from `onResponse` runs in its own transaction after the last attempt. If it fails, its changes are rolled back and the error is saved to `callback_error`. It is started again only after a conflict with another transaction, and only if it has not sent unsafe HTTP requests. An action is cancelled after `OzmaDB:OutboxWorker:CallbackMaxRunTime` (`00:10:00` by default), and during shutdown after `OzmaDB:OutboxWorker:ShutdownGracePeriod` (`00:00:20` by default, counted from the start of the shutdown). A cancelled action counts as failed. The request is not sent again in any of these cases. If OzmaDB is killed before the action finishes, `callback_completed_at` stays empty.
 
 ## HTTP requests
 
