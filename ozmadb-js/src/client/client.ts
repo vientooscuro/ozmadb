@@ -124,7 +124,12 @@ interface IAnonymousUserViewRequest {
   query: string
 }
 
-interface IUserViewCommonRequest extends IQueryChunk {
+// Transport-level options, never sent as a part of the request body.
+export interface ITransportOpts {
+  signal?: AbortSignal
+}
+
+interface IUserViewCommonRequest extends IQueryChunk, ITransportOpts {
   args?: Record<ArgumentName, any>
   pretendUser?: string
   pretendRole?: IEntityRef
@@ -133,18 +138,15 @@ interface IUserViewCommonRequest extends IQueryChunk {
 interface IUserViewEntriesRequest extends IUserViewCommonRequest {}
 
 interface IAnonymousUserViewEntriesRequest
-  extends IUserViewEntriesRequest,
-    IAnonymousUserViewRequest {}
+  extends IUserViewEntriesRequest, IAnonymousUserViewRequest {}
 
 interface IUserViewExplainRequest
-  extends IUserViewCommonRequest,
-    IExplainFlags {}
+  extends IUserViewCommonRequest, IExplainFlags {}
 
 interface IAnonymousUserViewExplainRequest
-  extends IUserViewExplainRequest,
-    IAnonymousUserViewRequest {}
+  extends IUserViewExplainRequest, IAnonymousUserViewRequest {}
 
-interface IDomainsCommonRequest extends IQueryChunk {
+interface IDomainsCommonRequest extends IQueryChunk, ITransportOpts {
   rowId?: number
   pretendUser?: string
   pretendRole?: IEntityRef
@@ -154,11 +156,6 @@ interface IDomainsRequest extends IDomainsCommonRequest {}
 
 interface IDomainsExplainRequest extends IDomainsCommonRequest, IExplainFlags {}
 
-// Transport-level options, never sent as a part of the request body.
-export interface ITransportOpts {
-  signal?: AbortSignal
-}
-
 export interface IInfoRequestOpts extends ITransportOpts {}
 
 export interface IEntriesRequestOpts extends ITransportOpts {
@@ -167,17 +164,8 @@ export interface IEntriesRequestOpts extends ITransportOpts {
   pretendRole?: IEntityRef
 }
 
-// Splits transport-level options away from the ones that belong to the request body.
-const splitTransportOpts = <T extends ITransportOpts>(
-  opts?: T,
-): { signal?: AbortSignal; body: Omit<T, keyof ITransportOpts> } => {
-  const { signal, ...body } = opts ?? ({} as T)
-  return { signal, body }
-}
-
 export interface IEntriesExplainOpts
-  extends IEntriesRequestOpts,
-    IExplainFlags {}
+  extends IEntriesRequestOpts, IExplainFlags {}
 
 export interface IInsertEntityOp {
   type: 'insert'
@@ -205,10 +193,7 @@ export interface ICommandOp {
 }
 
 export type TransactionOp =
-  | IInsertEntityOp
-  | IUpdateEntityOp
-  | IDeleteEntityOp
-  | ICommandOp
+  IInsertEntityOp | IUpdateEntityOp | IDeleteEntityOp | ICommandOp
 
 export interface ITransaction {
   operations: TransactionOp[]
@@ -231,9 +216,7 @@ export interface IDeleteEntityResult {
 }
 
 export type TransactionOpResult =
-  | IInsertEntityResult
-  | IUpdateEntityResult
-  | IDeleteEntityResult
+  IInsertEntityResult | IUpdateEntityResult | IDeleteEntityResult
 
 export interface ITransactionResult {
   results: TransactionOpResult[]
@@ -352,6 +335,15 @@ export default class OzmaDBClient {
     })
   }
 
+  // Sends a request with transport-level options split away from the body.
+  private postRequest<T extends ITransportOpts>(
+    subUrl: string,
+    req: T,
+  ): Promise<unknown> {
+    const { signal, ...body } = req
+    return this.fetchJsonApi(subUrl, 'POST', body, signal)
+  }
+
   private fetchSendFileApi(
     subUrl: string,
     method: string,
@@ -370,38 +362,31 @@ export default class OzmaDBClient {
   // We use `POST` method to ensure we won't bloat URLs and to have full access to Chunk APIs.
   private getUserView = (
     path: string,
-    body: any,
-    signal?: AbortSignal,
+    req: IUserViewEntriesRequest,
   ): Promise<IViewExprResult> => {
-    return this.fetchJsonApi(
+    return this.postRequest(
       `views/${path}/entries`,
-      'POST',
-      body,
-      signal,
+      req,
     ) as Promise<IViewExprResult>
   }
 
   private getUserViewInfo = (
     path: string,
-    body: any,
-    signal?: AbortSignal,
+    req: IInfoRequestOpts,
   ): Promise<IViewInfoResult> => {
-    return this.fetchJsonApi(
+    return this.postRequest(
       `views/${path}/info`,
-      'POST',
-      body,
-      signal,
+      req,
     ) as Promise<IViewInfoResult>
   }
 
   private getUserViewExplain = (
     path: string,
-    body: any,
+    req: IUserViewExplainRequest,
   ): Promise<IViewExplainResult> => {
-    return this.fetchJsonApi(
+    return this.postRequest(
       `views/${path}/explain`,
-      'POST',
-      body,
+      req,
     ) as Promise<IViewExplainResult>
   }
 
@@ -410,13 +395,12 @@ export default class OzmaDBClient {
     args?: Record<string, unknown>,
     opts?: IEntriesRequestOpts,
   ): Promise<IViewExprResult> => {
-    const { signal, body } = splitTransportOpts(opts)
     const req: IAnonymousUserViewEntriesRequest = {
-      ...body,
+      ...opts,
       query,
       args,
     }
-    return this.getUserView('anonymous', req, signal)
+    return this.getUserView('anonymous', req)
   }
 
   getNamedUserView = (
@@ -424,24 +408,18 @@ export default class OzmaDBClient {
     args?: Record<string, unknown>,
     opts?: IEntriesRequestOpts,
   ): Promise<IViewExprResult> => {
-    const { signal, body } = splitTransportOpts(opts)
     const req: IUserViewEntriesRequest = {
-      ...body,
+      ...opts,
       args,
     }
-    return this.getUserView(`by_name/${ref.schema}/${ref.name}`, req, signal)
+    return this.getUserView(`by_name/${ref.schema}/${ref.name}`, req)
   }
 
   getNamedUserViewInfo = (
     ref: IUserViewRef,
     opts?: IInfoRequestOpts,
   ): Promise<IViewInfoResult> => {
-    const { signal, body } = splitTransportOpts(opts)
-    return this.getUserViewInfo(
-      `by_name/${ref.schema}/${ref.name}`,
-      body,
-      signal,
-    )
+    return this.getUserViewInfo(`by_name/${ref.schema}/${ref.name}`, opts ?? {})
   }
 
   getAnonymousUserViewExplain = (
@@ -504,9 +482,8 @@ export default class OzmaDBClient {
       ...opts,
       rowId,
     }
-    return this.fetchJsonApi(
+    return this.postRequest(
       `domains/${ref.entity.schema}/${ref.entity.name}/${ref.name}/entries`,
-      'POST',
       req,
     ) as Promise<IDomainValuesResult>
   }
@@ -520,9 +497,8 @@ export default class OzmaDBClient {
       ...opts,
       rowId,
     }
-    return this.fetchJsonApi(
+    return this.postRequest(
       `domains/${ref.entity.schema}/${ref.entity.name}/${ref.name}/explain`,
-      'POST',
       req,
     ) as Promise<IExplainedQuery>
   }
