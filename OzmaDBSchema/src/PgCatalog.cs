@@ -97,64 +97,46 @@ namespace OzmaDBSchema.PgCatalog
             "to_tsvector", "transaction_timestamp", "ts_headline", "uuidv4", "uuidv7", "websearch_to_tsquery",
         };
 
-        // Immutable functions can't read the database, so they can't be used to get around permissions.
-        // Everything else has to be listed explicitly: `schema_to_xml` or `query_to_xml` read any table.
-        public async Task<IEnumerable<string>> GetSafePgCatalogFunctionNames(CancellationToken cancellationToken)
+        // Functions that work with server files, processes or large objects. They can't be called from OzmaQL,
+        // no matter who has written the query.
+        public static readonly IReadOnlySet<string> DangerousFunctions = new HashSet<string>
         {
-            var volatilities = await this.Procs
+            "pg_read_file", "pg_read_binary_file", "pg_ls_dir", "pg_stat_file",
+            "pg_sleep", "pg_sleep_for", "pg_sleep_until", "pg_cancel_backend", "pg_terminate_backend",
+            "pg_reload_conf", "pg_rotate_logfile", "pg_switch_wal",
+            "pg_start_backup", "pg_stop_backup", "pg_backup_start", "pg_backup_stop", "pg_create_restore_point",
+            "lo_import", "lo_export", "lo_creat", "lo_create", "lo_unlink",
+            "pg_relation_filepath", "pg_filenode_relation",
+        };
+
+        public async Task<PgCatalogFunctions> GetPgCatalogFunctions(CancellationToken cancellationToken)
+        {
+            var types = await this.Types
+                .AsNoTracking()
+                .Where(t => t.TypType == 'b' || t.TypType == 'd' || t.TypType == 'e')
+                .Select(t => new { t.Oid, t.TypName })
+                .ToDictionaryAsync(t => t.Oid, t => t.TypName, cancellationToken);
+
+            var allProcs = await this.Procs
                 .AsNoTracking()
                 .Where(p => this.Namespaces.Any(ns => ns.Oid == p.ProNamespace && ns.NspName == "pg_catalog"))
-                .Select(p => new { p.ProName, p.ProVolatile })
-                .Distinct()
+                .Select(p => new { p.ProName, p.ProRetType, p.ProArgTypes, p.ProVolatile, p.ProRetSet, p.ProNArgs })
                 .ToListAsync(cancellationToken);
 
-            return volatilities
+            // Immutable functions can't read the database, so they can't be used to get around permissions.
+            // Everything else has to be listed explicitly: `schema_to_xml` or `query_to_xml` read any table.
+            var safeNames = allProcs
                 .GroupBy(p => p.ProName)
                 .Where(group => group.All(p => p.ProVolatile == 'i') || safeNonImmutableFunctions.Contains(group.Key))
                 .Select(group => group.Key)
                 .ToList();
-        }
 
-        public async Task<IEnumerable<PgCatalogFunction>> GetPgCatalogFunctions(CancellationToken cancellationToken)
-        {
-            // Dangerous/privileged functions that should never be exposed to users.
-            var blacklist = new HashSet<string>
-            {
-                "pg_read_file", "pg_read_binary_file", "pg_ls_dir", "pg_stat_file",
-                "pg_sleep", "pg_cancel_backend", "pg_terminate_backend",
-                "pg_reload_conf", "pg_rotate_logfile", "pg_switch_wal",
-                "pg_start_backup", "pg_stop_backup", "pg_create_restore_point",
-                "lo_import", "lo_export", "lo_creat", "lo_create", "lo_unlink",
-                "pg_relation_filepath", "pg_filenode_relation",
-            };
-
-            var pgNsOid = await this.Namespaces
-                .Where(ns => ns.NspName == "pg_catalog")
-                .Select(ns => ns.Oid)
-                .FirstOrDefaultAsync(cancellationToken);
-
-            if (pgNsOid == 0)
-                return Enumerable.Empty<PgCatalogFunction>();
-
-            var types = await this.Types
-                .AsNoTracking()
-                .Where(t => t.TypType == 'b' || t.TypType == 'd' || t.TypType == 'e')
-                .ToDictionaryAsync(t => t.Oid, t => t.TypName, cancellationToken);
-
-            var procs = await this.Procs
-                .AsNoTracking()
-                .Where(p =>
-                    p.ProNamespace == pgNsOid &&
-                    !p.ProRetSet &&
-                    p.ProVolatile != 'v' &&
-                    p.ProNArgs >= 0)
-                .Select(p => new { p.ProName, p.ProRetType, p.ProArgTypes, p.ProVolatile })
-                .ToListAsync(cancellationToken);
+            var procs = allProcs.Where(p => !p.ProRetSet && p.ProVolatile != 'v' && p.ProNArgs >= 0);
 
             var result = new List<PgCatalogFunction>();
             foreach (var proc in procs)
             {
-                if (blacklist.Contains(proc.ProName))
+                if (DangerousFunctions.Contains(proc.ProName))
                     continue;
                 if (!types.TryGetValue(proc.ProRetType, out var retTypName))
                     continue;
@@ -181,7 +163,7 @@ namespace OzmaDBSchema.PgCatalog
                     Volatile = proc.ProVolatile,
                 });
             }
-            return result;
+            return new PgCatalogFunctions { Functions = result, SafeNames = safeNames };
         }
 
         public async Task<IEnumerable<Namespace>> GetObjects(CancellationToken cancellationToken)
@@ -529,6 +511,13 @@ namespace OzmaDBSchema.PgCatalog
         public string RetTypName { get; set; } = null!;
         public string[] ArgTypNames { get; set; } = null!;
         public char Volatile { get; set; }
+    }
+
+    public class PgCatalogFunctions
+    {
+        public List<PgCatalogFunction> Functions { get; set; } = null!;
+        // Functions that can't be used to read data around permissions.
+        public List<string> SafeNames { get; set; } = null!;
     }
 
     [Flags]

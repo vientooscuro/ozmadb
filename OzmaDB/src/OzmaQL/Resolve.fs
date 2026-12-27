@@ -2227,6 +2227,9 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
             || Map.containsKey sqlName SQL.sqlKnownFunctions
             || Set.contains sqlName pgFunctions.Unprivileged
 
+        if Set.contains sqlName SQL.dangerousFunctions then
+            raisef QueryResolveException "Function %O is not allowed" name
+
         if not isUnprivileged then
             if not resolveFlags.AnyFunction then
                 raisef QueryResolveException "Function %O is not allowed in non-privileged queries" name

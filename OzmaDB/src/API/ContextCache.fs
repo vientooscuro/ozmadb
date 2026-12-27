@@ -74,8 +74,7 @@ let private loadPgFunctions
     : Task<SQL.PgFunctions> =
     task {
         use pg = createPgCatalogContext transaction
-        let! procs = pg.GetPgCatalogFunctions(cancellationToken)
-        let! safeFunctions = pg.GetSafePgCatalogFunctionNames(cancellationToken)
+        let! catalog = pg.GetPgCatalogFunctions(cancellationToken)
 
         let! userFunctions =
             transaction.System.UserFunctions
@@ -84,9 +83,9 @@ let private loadPgFunctions
                 .ToListAsync(cancellationToken)
 
         let functions: SQL.PgFunctions =
-            { Signatures = SQL.buildPgCatalogFunctions procs
+            { Signatures = SQL.buildPgCatalogFunctions catalog.Functions
               // User functions are registered by an administrator to be called from queries.
-              Unprivileged = Seq.append safeFunctions userFunctions |> Seq.map SQL.SQLName |> Set.ofSeq }
+              Unprivileged = Seq.append catalog.SafeNames userFunctions |> Seq.map SQL.SQLName |> Set.ofSeq }
 
         return functions
     }
@@ -1374,8 +1373,6 @@ for insert into
                                         (fun x -> x.SetProperty((fun x -> x.Value), (fun x -> string newVersion))),
                                         cancellationToken
                                     )
-
-                            let! pgFunctions = loadPgFunctions transaction cancellationToken
 
                             try
                                 let! _ = transaction.Commit(cancellationToken)
