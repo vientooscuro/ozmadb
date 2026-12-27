@@ -4,15 +4,17 @@ OzmaDB runs time triggers, action schedules and the HTTP outbox in background wo
 
 ## Time triggers
 
-A trigger with `on_time_fields` gets a task for every row with a value in one of these fields. The queue is maintained by SQL triggers on the table, so it follows every change in the same transaction: the entries API, commands, `ON DELETE CASCADE` and plain SQL. A changed time schedules the trigger again, even if it has already run. Saving the same value does nothing.
+A trigger with `on_time_fields` gets a task for every row with a value in one of these fields. The queue is maintained by SQL triggers on the table, so it follows every change in the same transaction: the entries API, commands, `ON DELETE CASCADE`, `TRUNCATE` and plain SQL. A changed time schedules the trigger again, even if it has already run. Saving the same value does nothing.
 
-The SQL triggers are created and updated by migrations. When time triggers are added or changed, the queue is updated for existing rows:
+The SQL triggers are created and updated by migrations. When time triggers of a table are added or changed, the queue is updated for its existing rows:
 
 - rows with a time in the future are scheduled;
 - rows with a time in the past are skipped, so a new trigger does not run for the whole history;
 - triggers that have already run for a row do not run again.
 
-Time triggers are not supported for system entities, such as those in the `public` schema. OzmaDB logs a warning about them.
+A renamed trigger, or one moved to another schema or entity, counts as a new one. Its future tasks are scheduled again, but runs that are already due or waiting for a retry are dropped, and the record of earlier runs is deleted.
+
+Time triggers are not supported for system entities: those in the `public` schema and in schemas from the preload file. Such a trigger is refused, unless `allow_broken` is set. Then its time fields are ignored, and its other events still work. When a database from an older version has such triggers, OzmaDB sets `allow_broken` for them at startup and logs a warning.
 
 A trigger or a scheduled action is cancelled after `OzmaDB:TimeTriggersWorker:MaxRunTime` (`00:10:00` by default). If OzmaDB is killed in the middle of a job, the job is started again a minute after this time has passed.
 
