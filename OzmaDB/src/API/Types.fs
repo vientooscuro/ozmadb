@@ -1168,7 +1168,7 @@ type SearchMatch =
       Name: string
       [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
       Entity: string option
-      // Rule part ("select", "update", "delete", "check") for role rules.
+      // Rule part ("select", "update", "delete", "check") for role rules, "fields.<name>.<part>" for field-level ones.
       [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
       Part: string option
       Line: int

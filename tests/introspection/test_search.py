@@ -1,6 +1,8 @@
 import time
 
-from conftest import insert
+import pytest
+
+from conftest import delete, insert, query_rows
 
 SEARCH_SCHEMA = "mcp_test"
 
@@ -18,8 +20,6 @@ def matches(api, q, **params) -> list[dict]:
 
 
 def schema_id(api):
-    from conftest import query_rows
-
     return query_rows(api, f"select id from public.schemas where name = '{SEARCH_SCHEMA}'")[0][0]
 
 
@@ -149,6 +149,83 @@ def test_search_long_line_excerpt_window(api, test_schema):
             "function": "export default async function handler(args) {\n" + body + "\n  return 1;\n}\n",
         },
     )
+def test_search_field_level_role_rules(api, test_schema):
+    [[role_entity_id]] = query_rows(api, "select id from public.role_entities where role_id=>name = 'mcp_test_role'")
+    field_id = insert(
+        api,
+        "public",
+        "role_column_fields",
+        {"role_entity_id": role_entity_id, "column_name": "name", "select": "name <> 'zzfieldrule'"},
+    )
+    try:
+        items = matches(api, "zzfieldrule", kinds="role_rules")
+        assert [(m["name"], m["entity"], m["part"], m["excerpt"]) for m in items] == [
+            ("mcp_test_role", "mcp_test.parent", "fields.name.select", "name <> 'zzfieldrule'")
+        ]
+    finally:
+        delete(api, "public", "role_column_fields", field_id)
+
+
+def test_search_limit_returns_sorted_prefix(api, test_schema):
+    body = search(api, "amount", limit="2000").json()
+    everything = body["matches"]
+    assert body["truncated"] is False
+    keys = [
+        (m["kind"], m["schema"], m["name"], m["part"] or "", m["entity"] or "", m["line"], m["column"])
+        for m in everything
+    ]
+    assert keys == sorted(keys)
+
+    for limit in range(1, len(everything) + 2):
+        body = search(api, "amount", limit=str(limit)).json()
+        assert body["matches"] == everything[:limit]
+        assert body["truncated"] is (limit < len(everything)), limit
+
+
+@pytest.mark.parametrize("params", [{"q": "e"}, {"q": "e", "regex": "true"}])
+def test_search_large_minified_line(api, test_schema, params):
+    line = "export const e=0,x=[" + ",".join(["e+12345678"] * 100_000) + "];"
+    # Other lines matter: a line that is the whole text is never copied.
+    source = f"// zz\n{line}\n"
+    module_id = insert(
+        api, "public", "modules", {"schema_id": schema_id(api), "path": "minified.mjs", "source": source}
+    )
+    try:
+        # The first search after a state change also loads the sources.
+        search(api, "zznothing")
+        start = time.monotonic()
+        resp = api.get("/introspection/search", params={"kinds": "modules", **params}, timeout=10)
+        elapsed = time.monotonic() - start
+        body = resp.json()
+        assert body["ok"] is True, body["errors"]
+        assert body["truncated"] is True
+        assert len(body["matches"]) == 200
+        found = [m for m in body["matches"] if m["name"] == "minified.mjs"]
+        assert found
+        expected = [i + 1 for i, c in enumerate(line[:4000]) if c == "e"]
+        assert [m["column"] for m in found] == expected[: len(found)]
+        for m in found:
+            assert m["line"] == 2
+            assert len(m["excerpt"]) == 240
+            assert m["excerpt"] in line
+        assert elapsed < 2, elapsed
+    finally:
+        delete(api, "public", "modules", module_id)
+
+
+def test_search_lines_and_line_endings(api, test_schema):
+    source = "export const a = 1;\r\n\r\n  // zzcrlf zzcrlf\r\n// zzcrlf"
+    module_id = insert(api, "public", "modules", {"schema_id": schema_id(api), "path": "crlf.mjs", "source": source})
+    try:
+        assert [(m["line"], m["column"], m["excerpt"]) for m in matches(api, "zzcrlf")] == [
+            (3, 6, "  // zzcrlf zzcrlf"),
+            (3, 13, "  // zzcrlf zzcrlf"),
+            (4, 4, "// zzcrlf"),
+        ]
+    finally:
+        delete(api, "public", "modules", module_id)
+
+
     (m,) = matches(api, "zzlong", kinds="actions")
     assert "zzlong" in m["excerpt"] and len(m["excerpt"]) == 240
     assert m["column"] == body.index("zzlong") + 1

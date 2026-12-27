@@ -552,13 +552,23 @@ let private loadMetadataSources (ctx: IContext) : Task<JSSource[]> =
                                     )
 
                                 let parts =
-                                    [ ("select", allowed.Select)
-                                      ("update", allowed.Update)
-                                      ("delete", allowed.Delete)
-                                      ("check", allowed.Check) ]
+                                    Seq.append
+                                        [ ("select", allowed.Select)
+                                          ("update", allowed.Update)
+                                          ("delete", allowed.Delete)
+                                          ("check", allowed.Check) ]
+                                        fieldParts
 
                                 for (part, text) in parts do
                                     match text with
+                                let fieldParts =
+                                    allowed.Fields
+                                    |> Map.toSeq
+                                    |> Seq.collect (fun (fieldName, field) ->
+                                        [ (sprintf "fields.%O.select" fieldName, field.Select)
+                                          (sprintf "fields.%O.update" fieldName, field.Update)
+                                          (sprintf "fields.%O.check" fieldName, field.Check) ])
+
                                     | Some text ->
                                         yield source "role_rule" schemaName (string roleName) entityStr (Some part) text
                                     | None -> ()
