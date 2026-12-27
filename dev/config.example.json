@@ -48,6 +48,7 @@
         "maxTimeoutMs": 15000,
         "maxRetries": 2,
         "retryBaseDelayMs": 200,
+        "maxResponseBytes": 10485760,
         "userAgent": "ozmadb/0.0"
       },
       "outbox": {
@@ -59,7 +60,13 @@
         "maxBodyBytes": 262144
       }
     },
+    "timeTriggersWorker": {
+      "maxRunTime": "00:10:00",
+      "maxAttempts": 100
+    },
     "outboxWorker": {
+      "maxParallelInstances": 16,
+      "maxIdlePollDelayMs": 5000,
       "pollDelayMs": 1000,
       "maxBatchPerConnection": 64
     }

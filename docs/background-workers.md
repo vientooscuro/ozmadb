@@ -1,6 +1,19 @@
 # Background workers
 
-OzmaDB runs time triggers, action schedules and the HTTP outbox in background workers. They poll every enabled instance. A failing instance is retried after a growing delay of up to one minute and does not hold up the others.
+OzmaDB runs time triggers, action schedules and the HTTP outbox in background workers. They poll every enabled instance. If `OzmaDB:HomeRegion` is set, instances of other regions are skipped, as in the HTTP API.
+
+Up to `MaxParallelInstances` instances are processed at the same time, and jobs of one instance run one after another. An instance with many jobs lets the others go first after `MaxBatchPerConnection` jobs or 10 seconds. A running job is not interrupted for that, so raise the limit if many instances have slow jobs. A failing instance is retried after a growing delay of up to one minute and does not hold up the others.
+
+An instance without jobs is polled less and less often, down to once in `MaxIdlePollDelayMs`. This is also the longest time a new job waits for an idle worker.
+
+These settings belong to `OzmaDB:OutboxWorker` and `OzmaDB:TimeTriggersWorker`, for each worker separately:
+
+| Setting | Default |
+|---|---|
+| `PollDelayMs` | 1000 |
+| `MaxIdlePollDelayMs` | 5000 |
+| `MaxBatchPerConnection` | 64 |
+| `MaxParallelInstances` | 16 |
 
 ## Time triggers
 
@@ -15,14 +28,38 @@ Use the entries API to change rows with time triggers. A trigger must also be re
 
 A trigger or a scheduled action is cancelled after `OzmaDB:TimeTriggersWorker:MaxRunTime` (`00:10:00` by default). If OzmaDB is killed in the middle of a job, the job is started again a minute after this time has passed.
 
+### Failed jobs
+
+A failed job is rolled back and started again after 5 seconds, then 10, and so on up to 5 minutes. After `OzmaDB:TimeTriggersWorker:MaxAttempts` attempts (100 by default, about 6 hours) OzmaDB logs an error and gives up. The last error stays in `last_error`:
+
+- **Time triggers.** The task stays in `public.time_trigger_tasks` and is not started any more. Change the time in the row to schedule it again. To retry all such tasks after fixing the cause, run `UPDATE public.time_trigger_tasks SET attempts = 0, due_at = now() WHERE attempts >= 100` in the database.
+- **Daily schedules.** Only the current run is given up: `last_run_at` is set, `attempts` is reset, and the schedule runs again at its next time. A long outage never stops a daily schedule for good. To repeat the run earlier, clear `last_run_at`.
+- **One-time schedules.** The schedule is disabled, and `last_run_at` stays empty. Set `is_enabled` to `true` to start it again.
+
 ## Outbox
 
 `OzmaDB.enqueueHttpRequest` saves a request in the current transaction, and the worker sends it after commit. The outcome is saved separately from the delivery, so conflicts with other transactions do not repeat a request.
 
-Delivery is still at-least-once: if OzmaDB is killed after the request is sent and before the outcome is saved, the request is sent again. Pass an idempotency key if the receiver supports it.
+Delivery is still at-least-once: if OzmaDB is killed after the request is sent and before the outcome is saved, the request is sent again. Pass an idempotency key if the receiver supports it. During a normal shutdown OzmaDB finishes the current request first, so give it at least `OzmaDB:JavaScript:Http:MaxTimeoutMs` to stop.
 
-## HTTP requests and conflicts
+A request that fails, or gets any status except 2xx, is sent again, whatever its method is. By default there are up to 5 retries (`maxRetries` in the call, `OzmaDB:JavaScript:Outbox:MaxRetries` in the config), and the delay grows from 5 seconds to 5 minutes. Pass `maxRetries: 0` for a request that must not be repeated after a timeout or an error.
+
+The action from `onResponse` runs in its own transaction after the last attempt. If it fails, its changes are rolled back and the error is saved to `callback_error`. It is started again only after a conflict with another transaction, and only if it has not sent unsafe HTTP requests. If OzmaDB is killed before the action finishes, `callback_completed_at` stays empty.
+
+## HTTP requests
+
+`OzmaDB.httpRequest` retries timeouts, connection errors and the statuses 429 and 5xx up to `OzmaDB:JavaScript:Http:MaxRetries` times (2 by default), but only for `GET`, `HEAD` and `OPTIONS`. Other methods are sent once, because the receiver may have handled a request that looks failed. Pass `retries` to retry them too, up to the same limit.
+
+A response may take up to `OzmaDB:JavaScript:Http:MaxResponseBytes` after decompression (10 MiB by default). `httpRequest` fails if it is larger. The outbox cuts the body instead, because sending the request again would not help.
+
+## Conflicts
 
 OzmaDB retries an API request from the start when its transaction conflicts with another one. After `OzmaDB.httpRequest` with any method except `GET`, `HEAD` and `OPTIONS` it returns the `concurrentUpdate` error instead, because the retry would send the request twice. Use the outbox for requests that change something.
 
 The same applies to time triggers and scheduled actions, but any failed job, including one that failed because of a conflict, is started again after a delay. Requests that must not be repeated belong in the outbox.
+
+## Events
+
+`OzmaDB.writeEvent` and failed requests write to `public.events` even if the transaction is rolled back. Events from an attempt that is retried because of a conflict are dropped, since the next attempt writes them again.
+
+`OzmaDB:JavaScript:Events:SampleRate` sets the share of `writeEvent` and `writeEventSync` calls to keep. In events written outside of the transaction, a field longer than `OzmaDB:EventLogger:MaxFieldLength` characters (16384 by default) is replaced with `{"truncated": true, "value": "..."}`, where `value` is the beginning of the original JSON.
