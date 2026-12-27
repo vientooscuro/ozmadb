@@ -84,6 +84,21 @@ def test_sql_value_serialization(api):
     assert row[7] == "NaN"
 
 
+def test_sql_type_modifiers_keep_conversion(api):
+    ret = run_sql(
+        api,
+        "select 12.5::numeric(10,2) as n, '2024-05-06 07:08:09.5+00'::timestamptz(3) as ts, "
+        "'2024-05-06 07:08:09'::timestamp(0) as lts, 'ab'::varchar(5) as s",
+    )
+    assert ret["ok"] is True, ret
+    [row] = ret["rows"]
+    assert row[0] == 12.5
+    assert "T" in row[1]
+    assert datetime.fromisoformat(row[1]) == datetime(2024, 5, 6, 7, 8, 9, 500000, tzinfo=timezone.utc)
+    assert row[2:] == ["2024-05-06T07:08:09", "ab"]
+    assert ret["columns"][0]["pgType"].replace(" ", "") == "numeric(10,2)"
+
+
 def test_sql_params(api):
     ret = run_sql(api, "select $1::int + 1 as x, $2::text as s", params=[41, "hi"])
     assert ret["ok"] is True, ret

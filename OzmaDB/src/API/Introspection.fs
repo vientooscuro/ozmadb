@@ -861,8 +861,13 @@ let private runWrappedQuery (ctx: IContext) (query: string) (pars: SqlParam[]) (
                       PgType = reader.GetDataTypeName i
                       JsonAsText = None })
 
-            let isJsonColumn =
-                columns |> Array.map (fun c -> c.PgType = "json" || c.PgType = "jsonb")
+            // Unlike `PgType`, has no type modifiers: `numeric` instead of `numeric(10,2)`.
+            let baseTypes =
+                Array.init reader.FieldCount (fun i ->
+                    let pgType = reader.GetPostgresType i
+                    if pgType.Namespace = "pg_catalog" then pgType.Name else "")
+
+            let isJsonColumn = baseTypes |> Array.map (fun t -> t = "json" || t = "jsonb")
 
             let jsonAsText = Array.create columns.Length false
 
@@ -922,7 +927,7 @@ let private runWrappedQuery (ctx: IContext) (query: string) (pars: SqlParam[]) (
                                 else if isJsonColumn.[i] && text.Length > maxParsedJsonLength then
                                     JValue(text) :> JToken
                                 else
-                                    sqlTextValue columns.[i].PgType text
+                                    sqlTextValue baseTypes.[i] text
 
                         tooLarge <- totalLength > int64 maxSqlResultLength
                         i <- i + 1
