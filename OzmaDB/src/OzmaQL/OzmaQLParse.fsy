@@ -333,7 +333,7 @@ let private parseIntervalLiteral (value : string) : FieldValue =
 // Non-assoc doesn't work correctly in F#: https://github.com/fsprojects/FsLexYacc/issues/39
 %nonassoc IS
 %nonassoc EQ NOT_EQ LESS_EQ LESS GREATER GREATER_EQ
-%nonassoc IN LIKE ILIKE SIMILAR
+%nonassoc IN LIKE ILIKE SIMILAR BETWEEN
 %left LIKE_OP NOT_LIKE_OP ILIKE_OP NOT_ILIKE_OP MATCH_REGEX MATCH_REGEX_CI NOT_MATCH_REGEX NOT_MATCH_REGEX_CI CONCAT ARROW DOUBLE_ARROW
 %left PLUS MINUS
 %left MULTIPLY DIVIDE MOD
@@ -1026,11 +1026,17 @@ EnumList:
 
 // We allow some keywords that can't appear near a name as names.
 Name:
-    | ID      { OzmaQLName $1 }
-    | ACTION  { OzmaQLName "action" }
-    | CASCADE { OzmaQLName "cascade" }
-    | TYPE    { OzmaQLName "type" }
-    | FIELD   { OzmaQLName "field" }
+    | ID        { OzmaQLName $1 }
+    | ACTION    { OzmaQLName "action" }
+    | CASCADE   { OzmaQLName "cascade" }
+    | TYPE      { OzmaQLName "type" }
+    | FIELD     { OzmaQLName "field" }
+    | FILTER    { OzmaQLName "filter" }
+    | OVER      { OzmaQLName "over" }
+    | PARTITION { OzmaQLName "partition" }
+    | EXISTS    { OzmaQLName "exists" }
+    | BETWEEN   { OzmaQLName "between" }
+    | CROSS     { OzmaQLName "cross" }
 
 IndexOpClass:
     |      { None }
