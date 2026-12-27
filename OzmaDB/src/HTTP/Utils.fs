@@ -385,12 +385,17 @@ type UserTokenInfo =
       Email: string option
       IsGlobalAdmin: bool }
 
+type private InstanceAccessError =
+    | IAEWrongRegion of string
+    | IAEDenied
+    | IAEUnauthenticated
+
 type private LongRunningType =
     | LRNo
     | LRYes
     | LRHybrid
 
-let private getUserTokenInfo (client: string) (email: string option) (ctx: HttpContext) : UserTokenInfo =
+let private getUserTokenInfo (client: string) (ctx: HttpContext) : UserTokenInfo =
     let userRoles = ctx.User.FindFirst "realm_access"
 
     let isGlobalAdmin =
@@ -401,8 +406,13 @@ let private getUserTokenInfo (client: string) (email: string option) (ctx: HttpC
             false
 
     { Client = client
-      Email = email
+      Email = Option.ofObj (ctx.User.FindFirstValue ClaimTypes.Email)
       IsGlobalAdmin = isGlobalAdmin }
+
+let private tryUserTokenInfo (ctx: HttpContext) : UserTokenInfo option =
+    ctx.User.FindFirstValue "azp"
+    |> Option.ofObj
+    |> Option.map (fun client -> getUserTokenInfo client ctx)
 
 let inline setPretendRole
     (api: IOzmaDBAPI)
@@ -493,6 +503,19 @@ let private getIpAddress (ctx: HttpContext) =
     | (true, ip) -> Seq.last ip
     | (false, _) -> string ctx.Connection.RemoteIpAddress
 
+let private getInstanceName (ctx: HttpContext) =
+    match ctx.Request.Headers.TryGetValue("X-OzmaDB-Instance") with
+    | (true, xInstance) when not <| Seq.isEmpty xInstance -> Seq.last xInstance
+    | _ -> ctx.Request.Host.Host
+
+let private readRateLimitPrefix = "rate_limit:read:"
+let private writeRateLimitPrefix = "rate_limit:write:"
+
+let private rateLimitClientId (prefix: string) (ctx: HttpContext) =
+    match ctx.User.FindFirstValue ClaimTypes.NameIdentifier with
+    | null -> prefix + getIpAddress ctx
+    | userId -> prefix + userId
+
 type HttpJobSettings() =
     member val RemoteIdleTimeout = TimeSpan(0, 0, 10) with get, set
     member val HybridLocalTimeout = TimeSpan(0, 0, 25) with get, set
@@ -531,18 +554,11 @@ type HttpJobUtils
         ctx.Items.Add(name, value)
 
     let withUser (f: UserTokenInfo -> HttpHandler) (next: HttpFunc) (ctx: HttpContext) =
-        let client = ctx.User.FindFirstValue "azp"
-
-        if isNull client then
-            requestError (RIRequest "No azp claim in security token") next ctx
-        else
-            addContext ctx "Client" client
-
-            let emailClaim = ctx.User.FindFirst ClaimTypes.Email
-            let email = if isNull emailClaim then None else Some emailClaim.Value
-
-            Option.iter (addContext ctx "Email") email
-            let info = getUserTokenInfo client email ctx
+        match tryUserTokenInfo ctx with
+        | None -> requestError (RIRequest "No azp claim in security token") next ctx
+        | Some info ->
+            addContext ctx "Client" info.Client
+            Option.iter (addContext ctx "Email") info.Email
             f info next ctx
 
     let getInstanceContext (instance: IInstance) (info: UserTokenInfo) =
@@ -574,13 +590,27 @@ type HttpJobUtils
           CanRead = instance.AnyoneCanRead }
 
     let lookupInstance (ctx: HttpContext) =
-        let instanceName =
-            match ctx.Request.Headers.TryGetValue("X-OzmaDB-Instance") with
-            | (true, xInstance) when not <| Seq.isEmpty xInstance -> Seq.last xInstance
-            | _ -> ctx.Request.Host.Host
-
+        let instanceName = getInstanceName ctx
         addContext ctx "Instance" instanceName
         instancesSource.GetInstance instanceName ctx.RequestAborted
+
+    // The only place which decides whether a request or an open socket may use the instance.
+    let resolveInstanceContext (instance: IInstance) (user: UserTokenInfo option) =
+        match (instancesSource.Region, instance.Region) with
+        | (Some homeRegion, Some instanceRegion) when homeRegion <> instanceRegion ->
+            Error(IAEWrongRegion instanceRegion)
+        | _ ->
+            let identity =
+                match user with
+                | _ when instance.DisableSecurity -> Some(getAnonymousInstanceContext instance)
+                | Some info -> Some(getInstanceContext instance info)
+                | None when instance.AnyoneCanRead -> Some(getAnonymousInstanceContext instance)
+                | None -> None
+
+            match identity with
+            | None -> Error IAEUnauthenticated
+            | Some ictx when not instance.Published && not ictx.IsRoot -> Error IAEDenied
+            | Some ictx -> Ok ictx
 
     let withInstanceContext (f: InstanceContext -> HttpHandler) (next: HttpFunc) (ctx: HttpContext) =
         task {
@@ -593,32 +623,17 @@ type HttpJobUtils
                 | Some instanceRegion -> ctx.SetHttpHeader("X-OzmaDB-Region", instanceRegion)
                 | _ -> ()
 
-                match (instancesSource.Region, instance.Region) with
-                | (Some homeRegion, Some instanceRegion) when homeRegion <> instanceRegion ->
-                    return! requestError (RIWrongRegion instanceRegion) next ctx
-                | _ ->
-                    let nextCheck (ictx: InstanceContext) : HttpHandler =
-                        if not ictx.Instance.Published && not ictx.IsRoot then
-                            requestError (RIAccessDenied "Access denied")
-                        else
-                            f ictx
+                let proceed (user: UserTokenInfo option) : HttpHandler =
+                    match resolveInstanceContext instance user with
+                    | Ok ictx -> f ictx
+                    | Error(IAEWrongRegion region) -> requestError (RIWrongRegion region)
+                    | Error IAEDenied -> requestError (RIAccessDenied "Access denied")
+                    | Error IAEUnauthenticated -> challenge JwtBearerDefaults.AuthenticationScheme
 
-                    if instance.DisableSecurity then
-                        let ictx = getAnonymousInstanceContext instance
-                        return! nextCheck ictx next ctx
-                    else
-                        let failHandler =
-                            if instance.AnyoneCanRead then
-                                let ictx = getAnonymousInstanceContext instance
-                                nextCheck ictx
-                            else
-                                challenge JwtBearerDefaults.AuthenticationScheme
-
-                        let proceed (info: UserTokenInfo) =
-                            let ictx = getInstanceContext instance info
-                            nextCheck ictx
-
-                        return! (requiresAuthentication failHandler >=> withUser proceed) next ctx
+                if instance.DisableSecurity then
+                    return! proceed None next ctx
+                else
+                    return! (requiresAuthentication (proceed None) >=> withUser (Some >> proceed)) next ctx
         }
 
     let sendHttpJobResponse
@@ -854,13 +869,8 @@ type HttpJobUtils
         (next: HttpFunc)
         (ctx: HttpContext)
         =
-        let userId =
-            match ctx.User.FindFirstValue ClaimTypes.NameIdentifier with
-            | null -> getIpAddress ctx
-            | userId -> userId
-
         let limits =
-            { ClientId = prefix + userId
+            { ClientId = rateLimitClientId prefix ctx
               Limits = getLimits inst }
             : RateLimits
 
@@ -876,21 +886,11 @@ type HttpJobUtils
             checkRateLimit prefix getLimits ictx.Instance (runJobWithApi true ictx f next))
 
     // Capture only identity and routing data, never the request or its database context.
+    // `f` doesn't run when the instance, the user or the read quota no longer allow it.
     member _.RealtimeReader(ctx: HttpContext) =
-        let instanceName =
-            match ctx.Request.Headers.TryGetValue("X-OzmaDB-Instance") with
-            | true, values when not (Seq.isEmpty values) -> Seq.last values
-            | _ -> ctx.Request.Host.Host
-
-        let clientId =
-            match ctx.User.FindFirstValue ClaimTypes.NameIdentifier with
-            | null -> getIpAddress ctx
-            | id -> id
-
-        let user =
-            match ctx.User.FindFirstValue "azp" with
-            | null -> None
-            | client -> Some(getUserTokenInfo client (Option.ofObj (ctx.User.FindFirstValue ClaimTypes.Email)) ctx)
+        let instanceName = getInstanceName ctx
+        let clientId = rateLimitClientId readRateLimitPrefix ctx
+        let user = tryUserTokenInfo ctx
 
         fun language theme f ct ->
             task {
@@ -899,19 +899,13 @@ type HttpJobUtils
                 | Some inst ->
                     use _ = inst
 
-                    let identity =
-                        match user with
-                        | Some info when not inst.DisableSecurity -> getInstanceContext inst info
-                        | _ -> getAnonymousInstanceContext inst
-
-                    if
-                        (inst.Published || identity.IsRoot)
-                        && (identity.IsRoot || identity.CanRead || user.IsSome)
-                    then
-                        let! allowed = rateLimiter.AllowRealtimeRead(clientId, inst.ReadRateLimitsPerUser, ct)
+                    match resolveInstanceContext inst user with
+                    | Error _ -> ()
+                    | Ok ictx ->
+                        let! allowed = rateLimiter.AllowWithoutResponse(clientId, inst.ReadRateLimitsPerUser, ct)
 
                         if allowed then
-                            let! _ = runWithApi false identity language theme f ct
+                            let! _ = runWithApi false ictx language theme f ct
                             ()
             }
 
@@ -925,7 +919,7 @@ type HttpJobUtils
         withInstanceContext (fun inst -> runJobWithApi false inst f)
 
     member this.PerformReadJob(f: IOzmaDBAPI -> Task<HttpJobResponse>) =
-        withRateLimitCheck "rate_limit:read:" (fun inst -> inst.ReadRateLimitsPerUser) f
+        withRateLimitCheck readRateLimitPrefix (fun inst -> inst.ReadRateLimitsPerUser) f
 
     member this.PerformWriteJob(f: IOzmaDBAPI -> Task<HttpJobResponse>) =
-        withRateLimitCheck "rate_limit:write:" (fun inst -> inst.WriteRateLimitsPerUser) f
+        withRateLimitCheck writeRateLimitPrefix (fun inst -> inst.WriteRateLimitsPerUser) f
