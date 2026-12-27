@@ -44,13 +44,13 @@ type DatabaseConnection(loggerFactory: ILoggerFactory, connectionString: string)
     member this.CloseAsync() = connection.CloseAsync()
 
 [<TailCall>]
-let rec private getPostgresException (e: exn) =
+let rec getPostgresException (e: exn) =
     match e with
     | :? PostgresException as perr -> Some perr
     | e when not <| isNull e.InnerException -> getPostgresException e.InnerException
     | _ -> None
 
-let inline private (|IsPostgresException|_|) (e: exn) = getPostgresException e
+let (|IsPostgresException|_|) (e: exn) = getPostgresException e
 
 let inline private tryEFUpdateQuery (f: unit -> Task<'a>) : Task<'a> =
     task {

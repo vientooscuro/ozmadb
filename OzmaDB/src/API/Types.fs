@@ -1017,6 +1017,7 @@ type ValidateErrorKind =
     | [<CaseKey("migration_conflict")>] VEKMigrationConflict
     | [<CaseKey("lock_timeout")>] VEKLockTimeout
     | [<CaseKey("timeout")>] VEKTimeout
+    | [<CaseKey("quota_exceeded")>] VEKQuotaExceeded
     | [<CaseKey("read_only")>] VEKReadOnly
     | [<CaseKey("sql")>] VEKSql
     | [<CaseKey("extension_missing")>] VEKExtensionMissing

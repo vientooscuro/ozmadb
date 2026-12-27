@@ -8,6 +8,7 @@ open Newtonsoft.Json
 
 open OzmaDB.OzmaUtils
 open OzmaDB.Exception
+open OzmaDB.Connection
 open OzmaDB.UserViews.Types
 open OzmaDB.OzmaQL.AST
 open OzmaDB.Layout.Types
@@ -253,6 +254,15 @@ let private addColumnTypes (info: UserViewInfo) (compiled: CompiledViewExpr) : C
     { compiled with
         Columns = Array.map addType compiled.Columns }
 
+// Views are only read, so one savepoint before all of them is enough: it survives rolling back to it.
+let private dryRunSavepoint = "__user_views_dry_run"
+
+// Says nothing about the view itself.
+let private isTimeout (e: exn) =
+    match e with
+    | IsPostgresException pe -> pe.SqlState = "57014" || pe.SqlState = "55P03"
+    | _ -> false
+
 type private DryRunner
     (
         layout: Layout,
@@ -260,6 +270,7 @@ type private DryRunner
         conn: QueryConnection,
         forceAllowBroken: bool,
         onlyWithAllowBroken: bool option,
+        inTransaction: bool,
         cancellationToken: CancellationToken
     ) =
     let mutable serializedFields: Map<ResolvedFieldRef, SerializedColumnField> =
@@ -526,7 +537,17 @@ type private DryRunner
                                 let comment = sprintf "Dry-run of %O" ref
                                 let! r = dryRunUserView uv (Some comment)
                                 return Some(name, Ok r)
-                            with :? UserViewDryRunException as e when uv.AllowBroken || forceAllowBroken ->
+                            with :? UserViewDryRunException as e when
+                                (uv.AllowBroken || forceAllowBroken) && not (inTransaction && isTimeout e) ->
+                                if inTransaction then
+                                    let! _ =
+                                        conn.ExecuteNonQuery
+                                            (sprintf "ROLLBACK TO SAVEPOINT %s" dryRunSavepoint)
+                                            Map.empty
+                                            cancellationToken
+
+                                    ()
+
                                 return
                                     Some(
                                         name,
@@ -580,7 +601,7 @@ let dryRunUserViews
     : Task<PrefetchedUserViews> =
     task {
         let runner =
-            DryRunner(layout, triggers, conn, forceAllowBroken, onlyWithAllowBroken, cancellationToken)
+            DryRunner(layout, triggers, conn, forceAllowBroken, onlyWithAllowBroken, false, cancellationToken)
 
         return! runner.DryRunUserViews userViews
     }
@@ -592,5 +613,21 @@ let dryRunAnonymousUserView
     (q: ResolvedUserView)
     (cancellationToken: CancellationToken)
     : Task<PrefetchedUserView> =
-    let runner = DryRunner(layout, triggers, conn, false, None, cancellationToken)
+    let runner =
+        DryRunner(layout, triggers, conn, false, None, false, cancellationToken)
+
     runner.DryRunAnonymousUserView q None
+
+// Checks every view like `dryRunUserViews` with `forceAllowBroken`, but can be used inside a transaction.
+let dryRunUserViewsInTransaction
+    (conn: QueryConnection)
+    (layout: Layout)
+    (triggers: MergedTriggers)
+    (userViews: UserViews)
+    (cancellationToken: CancellationToken)
+    : Task<PrefetchedUserViews> =
+    task {
+        let! _ = conn.ExecuteNonQuery (sprintf "SAVEPOINT %s" dryRunSavepoint) Map.empty cancellationToken
+        let runner = DryRunner(layout, triggers, conn, true, None, true, cancellationToken)
+        return! runner.DryRunUserViews userViews
+    }

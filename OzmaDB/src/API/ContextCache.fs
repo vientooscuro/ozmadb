@@ -134,12 +134,18 @@ type private MigrationMode =
     | MMCommit
     | MMDryRun of DryRunMode
 
+[<NoEquality; NoComparison>]
+type private BrokenObject =
+    { Name: string
+      Error: exn
+      // Fails the migration even with `forceAllowBroken`, as preloaded objects are never marked as broken.
+      IsFatal: bool }
+
 // Everything a validated migration produces that is needed to commit it.
 [<NoEquality; NoComparison>]
 type private ValidatedMigration =
     { Layout: Layout
       Migration: MigrationPlan
-      WantedUserMeta: SQL.DatabaseMeta
       JSEngines: RuntimeLocal<OzmaJSEngine>
       Actions: ResolvedActions
       Triggers: OzmaDB.Triggers.Types.ResolvedTriggers
@@ -150,122 +156,51 @@ type private ValidatedMigration =
       Permissions: Permissions
       CheckedPrefetchedUserViews: PrefetchedUserViews
       // Objects that would be broken and are not allowed to be; filled only in dry-run mode.
-      BrokenObjects: (string * exn) list }
+      BrokenObjects: BrokenObject list }
 
-// Mirrors the `checkBroken*` traversals from `Operations.Preload`.
 let private collectBrokenObjects
+    (preload: Preload)
     (layout: Layout)
     (actions: PreparedActions)
     (triggers: PreparedTriggers)
     (attrs: OzmaDB.Attributes.Types.DefaultAttributes)
-    (userViews: UserViews)
+    (userViews: (SchemaName * UserViewName option * exn) seq)
     (perms: Permissions)
-    : (string * exn) list =
-    [ for KeyValue(schemaName, schema) in layout.Schemas do
-          for KeyValue(entityName, entity) in schema.Entities do
-              for KeyValue(compName, maybeComputedField) in entity.ComputedFields do
-                  match maybeComputedField with
-                  | Error err when not err.AllowBroken ->
-                      let ref: ResolvedFieldRef =
-                          { Entity =
-                              { Schema = schemaName
-                                Name = entityName }
-                            Name = compName }
+    : BrokenObject list =
+    let broken schemaName name error =
+        { Name = name
+          Error = error
+          IsFatal = Map.containsKey schemaName preload.Schemas }
 
-                      yield (sprintf "Computed field %O" ref, err.Error)
-                  | _ -> ()
+    // User views are checked after a forced commit, so they can't fail it.
+    let brokenView name error =
+        { Name = name
+          Error = error
+          IsFatal = false }
 
-      for KeyValue(schemaName, schema) in attrs.Schemas do
-          for KeyValue(attrsSchemaName, attrsSchema) in schema.Schemas do
-              for KeyValue(attrsEntityName, attrsEntity) in attrsSchema.Entities do
-                  for KeyValue(attrsFieldName, maybeAttr) in attrsEntity.Fields do
-                      match maybeAttr with
-                      | Error err when not err.AllowBroken ->
-                          let ref: ResolvedFieldRef =
-                              { Entity =
-                                  { Schema = attrsSchemaName
-                                    Name = attrsEntityName }
-                                Name = attrsFieldName }
+    [ for (ref, e) in brokenComputedFields layout do
+          broken ref.Entity.Schema (sprintf "Computed field %O" ref) e
 
-                          yield (sprintf "Default attributes from %O for field %O" schemaName ref, err.Error)
-                      | _ -> ()
+      for (schemaName, ref, e) in brokenAttributes attrs do
+          broken schemaName (sprintf "Default attributes from %O for field %O" schemaName ref) e
 
-      for KeyValue(schemaName, schema) in actions.Schemas do
-          for KeyValue(actionName, maybeAction) in schema.Actions do
-              match maybeAction with
-              | Error err when not err.AllowBroken ->
-                  let ref: ActionRef =
-                      { Schema = schemaName
-                        Name = actionName }
+      for (ref, e) in brokenActions actions do
+          broken ref.Schema (sprintf "Action %O" ref) e
 
-                  yield (sprintf "Action %O" ref, err.Error)
-              | _ -> ()
+      for (ref, e) in brokenTriggers triggers do
+          broken ref.Schema (sprintf "Trigger %O" ref) e
 
-      for KeyValue(schemaName, schema) in triggers.Schemas do
-          for KeyValue(triggerSchemaName, triggersSchema) in schema.Schemas do
-              for KeyValue(triggerEntityName, triggersEntity) in triggersSchema.Entities do
-                  for KeyValue(triggerName, maybeTrigger) in triggersEntity.Triggers do
-                      match maybeTrigger with
-                      | Error err when not err.AllowBroken ->
-                          let ref: OzmaDB.Triggers.Types.TriggerRef =
-                              { Schema = schemaName
-                                Entity =
-                                  { Schema = triggerSchemaName
-                                    Name = triggerEntityName }
-                                Name = triggerName }
+      for (schemaName, maybeName, e) in userViews do
+          match maybeName with
+          | Some name ->
+              let ref: ResolvedUserViewRef = { Schema = schemaName; Name = name }
+              brokenView (sprintf "User view %O" ref) e
+          | None -> brokenView (sprintf "User view generator for schema %O" schemaName) e
 
-                          yield (sprintf "Trigger %O" ref, err.Error)
-                      | _ -> ()
-
-      for KeyValue(schemaName, maybeSchema) in userViews.Schemas do
-          match maybeSchema with
-          | Ok schema ->
-              for KeyValue(uvName, maybeUv) in schema.UserViews do
-                  match maybeUv with
-                  | Error err when not err.AllowBroken ->
-                      let ref: ResolvedUserViewRef = { Schema = schemaName; Name = uvName }
-                      yield (sprintf "User view %O" ref, err.Error)
-                  | _ -> ()
-          | Error err when not err.AllowBroken ->
-              yield (sprintf "User view generator for schema %O" schemaName, err.Error)
-          | _ -> ()
-
-      for KeyValue(schemaName, schema) in perms.Schemas do
-          for KeyValue(roleName, maybeRole) in schema.Roles do
-              let roleRef: ResolvedRoleRef = { Schema = schemaName; Name = roleName }
-
-              match maybeRole with
-              | Ok role ->
-                  for KeyValue(allowedSchemaName, allowedSchema) in role.Permissions.Schemas do
-                      for KeyValue(allowedEntityName, maybeEntity) in allowedSchema.Entities do
-                          let entityRef: ResolvedEntityRef =
-                              { Schema = allowedSchemaName
-                                Name = allowedEntityName }
-
-                          let name = sprintf "Role %O for entity %O" roleRef entityRef
-
-                          match maybeEntity with
-                          | Ok entity ->
-                              match entity.Insert with
-                              | Error e when not entity.AllowBroken -> yield (name, e)
-                              | _ -> ()
-
-                              match entity.Delete with
-                              | Error e when not entity.AllowBroken -> yield (name, e)
-                              | _ -> ()
-                          | Error err when not err.AllowBroken -> yield (name, err.Error)
-                          | _ -> ()
-              | Error err when not err.AllowBroken -> yield (sprintf "Role %O" roleRef, err.Error)
-              | _ -> () ]
-
-let private isLockTimeout (e: exn) =
-    let rec go (e: exn) =
-        match e with
-        | null -> false
-        | :? PostgresException as pe when pe.SqlState = "55P03" -> true
-        | _ -> go e.InnerException
-
-    go e
+      for (roleRef, maybeEntity, e) in brokenPermissions perms do
+          match maybeEntity with
+          | Some entityRef -> broken roleRef.Schema (sprintf "Role %O for entity %O" roleRef entityRef) e
+          | None -> broken roleRef.Schema (sprintf "Role %O" roleRef) e ]
 
 let private isResolveError (e: exn) =
     match e with
@@ -287,10 +222,12 @@ let private isResolveError (e: exn) =
 let private migrationErrorItem (e: exn) : ValidateErrorItem =
     let (kind, message) =
         match e with
-        | _ when isLockTimeout e -> (VEKLockTimeout, fullUserMessage e)
+        | IsPostgresException pe when pe.SqlState = "55P03" -> (VEKLockTimeout, fullUserMessage e)
+        | IsPostgresException pe when pe.SqlState = "57014" -> (VEKTimeout, fullUserMessage e)
         | :? ContextException as ce ->
             match ce.Details with
             | GEMigrationConflict -> (VEKMigrationConflict, ce.Details.LogMessage)
+            | GEQuotaExceeded _ -> (VEKQuotaExceeded, ce.Details.LogMessage)
             | _ when isResolveError ce.InnerException -> (VEKResolve, ce.Details.LogMessage)
             | _ -> (VEKMigration, ce.Details.LogMessage)
         | _ -> (VEKMigration, fullUserMessage e)
@@ -1305,6 +1242,9 @@ for insert into
                             | MMDryRun DRFull -> true
                             | MMDryRun DRPlan -> false
 
+                        // A forced commit runs the views after committing and marks the failed ones as broken.
+                        let allowBrokenViews = mode = MMDryRun DRFull && forceAllowBroken
+
                         match mode with
                         | MMCommit -> logger.LogInformation("Starting migration")
                         | MMDryRun _ -> logger.LogInformation("Starting migration dry run")
@@ -1397,9 +1337,6 @@ for insert into
                                     ),
                                     e
                                 )
-
-                        // Store actual user metadata after migration and user-defined DDL execution.
-                        let! wantedUserMeta = buildUserDatabaseMeta transaction preload cancellationToken
 
                         let oldAssertions =
                             buildAssertions oldState.Context.Layout (filterUserLayout oldState.Context.Layout)
@@ -1595,6 +1532,14 @@ for insert into
                             task {
                                 if not runViews then
                                     return emptyPrefetchedUserViews
+                                else if allowBrokenViews then
+                                    return!
+                                        dryRunUserViewsInTransaction
+                                            transaction.Connection.Query
+                                            layout
+                                            mergedTriggers
+                                            userViews
+                                            cancellationToken
                                 else
                                     try
                                         return!
@@ -1619,18 +1564,25 @@ for insert into
                             match mode with
                             | MMCommit -> []
                             | MMDryRun _ ->
+                                let brokenViews =
+                                    if allowBrokenViews then
+                                        brokenUserViews checkedPrefetchedUserViews.Schemas (fun schema ->
+                                            schema.UserViews)
+                                    else
+                                        brokenUserViews userViews.Schemas (fun schema -> schema.UserViews)
+
                                 collectBrokenObjects
+                                    preload
                                     layout
                                     preparedActions
                                     preparedTriggers
                                     defaultAttrs
-                                    userViews
+                                    brokenViews
                                     permissions
 
                         return
                             ({ Layout = layout
                                Migration = migration
-                               WantedUserMeta = wantedUserMeta
                                JSEngines = jsEngines
                                Actions = actions
                                Triggers = triggers
@@ -1656,7 +1608,8 @@ for insert into
                             let! validated = validateMigration MMCommit
                             let layout = validated.Layout
                             let migration = validated.Migration
-                            let wantedUserMeta = validated.WantedUserMeta
+                            // Actual user metadata after migration and user-defined DDL execution; no DDL runs later.
+                            let! wantedUserMeta = buildUserDatabaseMeta transaction preload cancellationToken
                             let jsEngines = validated.JSEngines
                             let actions = validated.Actions
                             let triggers = validated.Triggers
@@ -1847,50 +1800,79 @@ for insert into
                               Ddl = []
                               BrokenObjects = [] }
 
-                        if not needMigration then
-                            return
-                                { Ok = true
-                                  Errors = []
-                                  Ddl = []
-                                  BrokenObjects = [] }
-                        else
-                            let! localSuccess = cachedStateLock.WaitAsync(0)
-
-                            if not localSuccess then
-                                return failed (ContextException(GEMigrationConflict))
-                            else
+                        let checkCommitCallbacks layout =
+                            task {
                                 try
+                                    do! runCommitCallbacks layout
+                                    return []
+                                with :? ContextException as e ->
+                                    return [ migrationErrorItem e ]
+                            }
+
+                        let brokenObjectError (broken: BrokenObject) =
+                            let problem =
+                                if forceAllowBroken then
+                                    "is broken and cannot be marked as such"
+                                else
+                                    "is broken"
+
+                            { Message = sprintf "%s %s: %s" broken.Name problem (fullUserMessage broken.Error)
+                              Kind = VEKResolve
+                              Line = None
+                              Column = None
+                              Path = None }
+
+                        let validate () =
+                            task {
+                                do! acquireMigrationLock ()
+                                let! validated = validateMigration (MMDryRun mode)
+                                let! userDDL = userDefinedDDLStatements transaction cancellationToken
+
+                                let ddl =
+                                    userDDL
+                                    @ (validated.Migration |> Seq.map (fun op -> op.ToSQLString()) |> Seq.toList)
+
+                                let brokenErrors =
+                                    validated.BrokenObjects
+                                    |> List.filter (fun broken -> not forceAllowBroken || broken.IsFatal)
+                                    |> List.map brokenObjectError
+
+                                let! callbackErrors = checkCommitCallbacks validated.Layout
+                                let errors = brokenErrors @ callbackErrors
+
+                                return
+                                    { Ok = List.isEmpty errors
+                                      Errors = errors
+                                      Ddl = ddl
+                                      BrokenObjects = validated.BrokenObjects |> List.map (fun broken -> broken.Name) }
+                            }
+
+                        try
+                            if not needMigration then
+                                let! errors = checkCommitCallbacks oldState.Context.Layout
+
+                                return
+                                    { Ok = List.isEmpty errors
+                                      Errors = errors
+                                      Ddl = []
+                                      BrokenObjects = [] }
+                            else
+                                let! localSuccess = cachedStateLock.WaitAsync(0)
+
+                                if not localSuccess then
+                                    return failed (ContextException(GEMigrationConflict))
+                                else
                                     try
-                                        do! acquireMigrationLock ()
-                                        let! validated = validateMigration (MMDryRun mode)
-                                        let! userDDL = userDefinedDDLStatements transaction cancellationToken
-
-                                        let ddl =
-                                            userDDL
-                                            @ (validated.Migration |> Seq.map (fun op -> op.ToSQLString()) |> Seq.toList)
-
-                                        let errors =
-                                            if forceAllowBroken then
-                                                []
-                                            else
-                                                validated.BrokenObjects
-                                                |> List.map (fun (name, e) ->
-                                                    { Message = sprintf "%s is broken: %s" name (fullUserMessage e)
-                                                      Kind = VEKResolve
-                                                      Line = None
-                                                      Column = None
-                                                      Path = None })
-
-                                        return
-                                            { Ok = List.isEmpty errors
-                                              Errors = errors
-                                              Ddl = ddl
-                                              BrokenObjects = List.map fst validated.BrokenObjects }
-                                    with
-                                    | :? ContextException as e -> return failed e
-                                    | e when isLockTimeout e -> return failed e
-                                finally
-                                    ignore <| cachedStateLock.Release()
+                                        return! validate ()
+                                    finally
+                                        ignore <| cachedStateLock.Release()
+                        with
+                        | :? ContextException as e when not cancellationToken.IsCancellationRequested -> return failed e
+                        // Serialization failures are left to the caller, which retries the request.
+                        | IsPostgresException pe as e when
+                            pe.SqlState <> "40001" && not cancellationToken.IsCancellationRequested
+                            ->
+                            return failed e
                     }
 
                 let commit () =
