@@ -2351,7 +2351,7 @@ type private QueryCompiler
         let ret =
             { Fields = fields
               Expr = SQL.DESelect expr
-              Materialized = cte.Materialized }
+              Materialized = Some <| Option.defaultValue false cte.Materialized }
             : SQL.CommonTableExpr
 
         (info, ret)
