@@ -281,6 +281,15 @@ let buildFullLayoutMeta (layout: Layout) (subLayout: Layout) : LayoutAssertions 
     let meta = SQL.unionDatabaseMeta meta1 meta2
     (assertions, meta)
 
+/// Wanted state of user tables. Building it requires the time triggers, as a migration would drop them otherwise.
+let buildUserLayoutMeta
+    (layout: Layout)
+    (userLayout: Layout)
+    (timeTriggers: TimeTriggers)
+    : LayoutAssertions * SQL.DatabaseMeta =
+    let (assertions, meta) = buildFullLayoutMeta layout userLayout
+    (assertions, SQL.unionDatabaseMeta meta (buildTimeTriggersMeta timeTriggers))
+
 let buildSchemaLayoutExceptPreload
     (systemContext: SystemContext)
     (preload: Preload)
@@ -798,10 +807,6 @@ let initialMigratePreload
 
         let! sourceTriggers = buildSchemaTriggers conn.System None cancellationToken
 
-        let mergedTriggers =
-            resolveTriggers isSystemSchema layout true sourceTriggers
-            |> mergeTriggers layout
-
         let! unsupportedTriggers =
             markUnsupportedTimeTriggers conn.System isSystemSchema layout sourceTriggers cancellationToken
 
@@ -811,20 +816,19 @@ let initialMigratePreload
                 ref
             )
 
-        let (_, newLayoutMeta) = buildFullLayoutMeta layout userLayout
+        let triggers = resolveTriggers isSystemSchema layout true sourceTriggers
 
-        let newUserMeta =
-            buildTimeTriggersMeta layout userLayout mergedTriggers
-            |> SQL.unionDatabaseMeta newLayoutMeta
+        let timeTriggers =
+            prepareTimeTriggers layout triggers (mergeTriggers layout triggers)
+
+        let (_, newUserMeta) = buildUserLayoutMeta layout userLayout timeTriggers
 
         let currentUserMeta =
             { filterUserMeta preload currentMeta with
                 Extensions = newSystemMeta.Extensions }
 
         let userMigration = planMigration currentUserMeta newUserMeta
-        let! _ = migrateDatabase conn.Connection.Query userMigration cancellationToken
-
-        do! syncTimeTriggerTasks conn.Connection.Query layout userLayout mergedTriggers userMigration cancellationToken
+        do! migrateUserDatabase conn.Connection.Query timeTriggers userMigration true cancellationToken
 
         // Second migration shouldn't produce any changes.
         let sanityCheck () =

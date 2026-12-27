@@ -1384,12 +1384,11 @@ for insert into
                         let mergedTriggers = mergeTriggers layout triggers
                         let userLayout = filterUserLayout layout
 
-                        // Actually migrate.
-                        let (newAssertions, layoutMeta) = buildFullLayoutMeta layout userLayout
+                        let timeTriggers = prepareTimeTriggers layout triggers mergedTriggers
 
-                        let wantedLayoutMeta =
-                            buildTimeTriggersMeta layout userLayout mergedTriggers
-                            |> SQL.unionDatabaseMeta layoutMeta
+                        // Actually migrate.
+                        let (newAssertions, wantedLayoutMeta) =
+                            buildUserLayoutMeta layout userLayout timeTriggers
 
                         let! protectedFunctions =
                             try
@@ -1407,15 +1406,12 @@ for insert into
 
                         if executeDDL then
                             try
-                                do! migrateDatabase transaction.Connection.Query migration cancellationToken
-
                                 do!
-                                    syncTimeTriggerTasks
+                                    migrateUserDatabase
                                         transaction.Connection.Query
-                                        layout
-                                        userLayout
-                                        mergedTriggers
+                                        timeTriggers
                                         migration
+                                        false
                                         cancellationToken
                             with :? QueryExecutionException as e ->
                                 raise

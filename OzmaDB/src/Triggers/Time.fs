@@ -32,6 +32,47 @@ type ClaimedTimeTriggerTask =
 let queueTableName = "public.time_trigger_tasks"
 let firedTableName = "public.time_trigger_fired_rows"
 
+/// Tasks of one trigger for one field of one entity.
+type TaskDefinition =
+    { Trigger: TriggerRef
+      EventEntity: ResolvedEntityRef
+      FieldName: FieldName }
+
+let private definitionFields: (string * (TaskDefinition -> string))[] =
+    [| ("trigger_schema", (fun def -> string def.Trigger.Schema))
+       ("trigger_entity_schema", (fun def -> string def.Trigger.Entity.Schema))
+       ("trigger_entity_name", (fun def -> string def.Trigger.Entity.Name))
+       ("trigger_name", (fun def -> string def.Trigger.Name))
+       ("event_entity_schema", (fun def -> string def.EventEntity.Schema))
+       ("event_entity_name", (fun def -> string def.EventEntity.Name))
+       ("field_name", (fun def -> string def.FieldName)) |]
+
+let taskDefinitionColumns = Array.map fst definitionFields
+
+/// Values for `taskDefinitionColumns`.
+let taskDefinitionValues (def: TaskDefinition) : string[] =
+    definitionFields |> Array.map (fun (_, getValue) -> getValue def)
+
+/// Reads the values of `taskDefinitionColumns` back.
+let parseTaskDefinition (values: string[]) : TaskDefinition =
+    let get column =
+        OzmaQLName values.[Array.findIndex (fun name -> name = column) taskDefinitionColumns]
+
+    { Trigger =
+        { Schema = get "trigger_schema"
+          Entity =
+            { Schema = get "trigger_entity_schema"
+              Name = get "trigger_entity_name" }
+          Name = get "trigger_name" }
+      EventEntity =
+        { Schema = get "event_entity_schema"
+          Name = get "event_entity_name" }
+      FieldName = get "field_name" }
+
+/// The unique key of both tables.
+let taskKeyColumns =
+    Array.append taskDefinitionColumns [| "row_id" |] |> String.concat ", "
+
 let triggerRefForEvent (eventEntity: ResolvedEntityRef) (trigger: MergedTrigger) : TriggerRef =
     let entityRef = Option.defaultValue eventEntity trigger.Inherited
 
@@ -190,20 +231,12 @@ SELECT
   due_at,
   transaction_timestamp()
 FROM moved
-ON CONFLICT (
-  trigger_schema,
-  trigger_entity_schema,
-  trigger_entity_name,
-  trigger_name,
-  event_entity_schema,
-  event_entity_name,
-  row_id,
-  field_name
-) DO NOTHING
+ON CONFLICT (%s) DO NOTHING
 """
                 queueTableName
                 (SQL.renderSqlInt taskId)
                 firedTableName
+                taskKeyColumns
 
         let! _ = query.ExecuteNonQuery q Map.empty cancellationToken
         return ()

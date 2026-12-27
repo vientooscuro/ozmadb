@@ -3,12 +3,15 @@
 /// They cover every way to change a row: the entries API, commands, cascades and plain SQL.
 module OzmaDB.Triggers.TimeSQL
 
+open System.Linq
 open System.Threading
 open System.Threading.Tasks
 
 open OzmaDB.OzmaUtils
 open OzmaDB.OzmaQL.AST
+open OzmaDB.OzmaQL.Compile
 open OzmaDB.Layout.Types
+open OzmaDB.Triggers.Types
 open OzmaDB.Triggers.Merge
 open OzmaDB.Triggers.Time
 open OzmaDB.SQL.Query
@@ -18,6 +21,8 @@ module SQL = OzmaDB.SQL.AST
 module SQL = OzmaDB.SQL.DDL
 module SQL = OzmaDB.SQL.Utils
 module PLPgSQL = OzmaDB.SQL.PLPgSQL
+
+let private functionPrefix = "__time_trigger__"
 
 /// Time triggers of one field for rows of exactly one entity type.
 [<NoEquality; NoComparison>]
@@ -34,15 +39,21 @@ type private TimeTable =
       Root: ResolvedEntity
       Fields: TimeField[] }
 
-    member this.TableName =
-        ({ Schema = Some(compileName this.Ref.Schema)
-           Name = compileName this.Ref.Name }
-        : SQL.TableRef)
-            .ToSQLString()
-
     member this.HasSubEntities = not (Map.isEmpty this.Root.Children)
 
-let private functionPrefix = "__time_trigger__"
+    member this.FunctionRef: SQL.SchemaObject =
+        { Schema = Some(compileName this.Ref.Schema)
+          Name = SQL.SQLName(functionPrefix + this.Root.HashName) }
+
+/// Time triggers of user entities, grouped by table.
+[<NoEquality; NoComparison>]
+type TimeTriggers =
+    private
+        {
+            Tables: TimeTable[]
+            /// Whether the trigger and the field exist, even if the trigger does not use the field now.
+            Exists: TaskDefinition -> bool
+        }
 
 let private getTimeTables (layout: Layout) (triggers: MergedTriggers) : TimeTable[] =
     let getFields (entityRef: ResolvedEntityRef) (entity: ResolvedEntity) =
@@ -74,79 +85,103 @@ let private getTimeTables (layout: Layout) (triggers: MergedTriggers) : TimeTabl
           Fields = fields |> Seq.map snd |> Seq.toArray })
     |> Seq.toArray
 
+let prepareTimeTriggers (layout: Layout) (triggers: ResolvedTriggers) (mergedTriggers: MergedTriggers) : TimeTriggers =
+    let triggerExists (ref: TriggerRef) =
+        Map.tryFind ref.Schema triggers.Schemas
+        |> Option.bind (fun db -> db.FindEntity ref.Entity)
+        |> Option.exists (fun entity -> Map.containsKey ref.Name entity.Triggers)
+
+    let fieldExists (def: TaskDefinition) =
+        layout.FindEntity def.EventEntity
+        |> Option.exists (fun entity -> Map.containsKey def.FieldName entity.ColumnFields)
+
+    { Tables = getTimeTables layout mergedTriggers
+      Exists = fun def -> triggerExists def.Trigger && fieldExists def }
+
+let private taskDefinition (field: TimeField) (trigger: MergedTrigger) : TaskDefinition =
+    { Trigger = triggerRefForEvent field.EventEntity trigger
+      EventEntity = field.EventEntity
+      FieldName = field.FieldName }
+
 let private sqlString (value: obj) = SQL.renderSqlString (string value)
 
 let private rootCondition (rootRef: ResolvedEntityRef) =
     sprintf "root_entity_schema = %s and root_entity_name = %s" (sqlString rootRef.Schema) (sqlString rootRef.Name)
 
-let private dueExpression (column: string) (trigger: MergedTrigger) =
+let private offsetInterval (trigger: MergedTrigger) =
     let unitName =
         match trigger.OnTimeOffsetUnit with
         | Source.TTOUMinutes -> "mins"
         | Source.TTOUHours -> "hours"
         | Source.TTOUDays -> "days"
 
-    sprintf "%s - make_interval(%s => %i)" column unitName trigger.OnTimeOffsetValue
+    sprintf "make_interval(%s => %i)" unitName trigger.OnTimeOffsetValue
+
+let private definitionColumns = String.concat ", " taskDefinitionColumns
+
+let private definitionValues (def: TaskDefinition) =
+    taskDefinitionValues def |> Seq.map sqlString |> String.concat ", "
 
 let private taskColumns =
-    "trigger_schema, trigger_entity_schema, trigger_entity_name, trigger_name, event_entity_schema, event_entity_name, root_entity_schema, root_entity_name, field_name, offset_value, offset_unit, row_id, due_at, locked_until, attempts, last_error"
+    definitionColumns
+    + ", offset_value, offset_unit, root_entity_schema, root_entity_name, row_id, due_at, locked_until, attempts, last_error"
 
-/// Values for all `taskColumns` up to `offset_unit`.
-let private taskConstants (table: TimeTable) (field: TimeField) (trigger: MergedTrigger) =
-    let triggerRef = triggerRefForEvent field.EventEntity trigger
+/// Values for `taskColumns` up to `offset_unit`.
+let private triggerValues (field: TimeField) (trigger: MergedTrigger) =
+    sprintf
+        "%s, %s, %s"
+        (definitionValues (taskDefinition field trigger))
+        (SQL.renderSqlInt trigger.OnTimeOffsetValue)
+        (sqlString trigger.OnTimeOffsetUnit)
 
-    [ sqlString triggerRef.Schema
-      sqlString triggerRef.Entity.Schema
-      sqlString triggerRef.Entity.Name
-      sqlString triggerRef.Name
-      sqlString field.EventEntity.Schema
-      sqlString field.EventEntity.Name
-      sqlString table.Ref.Schema
-      sqlString table.Ref.Name
-      sqlString field.FieldName
-      SQL.renderSqlInt trigger.OnTimeOffsetValue
-      sqlString trigger.OnTimeOffsetUnit ]
-    |> String.concat ", "
+let private rootValues (rootRef: ResolvedEntityRef) =
+    sprintf "%s, %s" (sqlString rootRef.Schema) (sqlString rootRef.Name)
+
+let private idColumn = sqlFunId.ToSQLString()
+
+/// Condition for rows of the exact entity type of `field`, or `None` if the table has only one type.
+let private typeCondition (row: string) (table: TimeTable) (field: TimeField) =
+    if table.HasSubEntities then
+        Some
+        <| sprintf "%s.%s = %s" row (sqlFunSubEntity.ToSQLString()) (sqlString field.TypeName)
+    else
+        None
 
 let private triggerFunctionBody (table: TimeTable) =
-    let deleteTasks row extraCondition =
+    let deleteTasks (condition: string) =
         [ queueTableName; firedTableName ]
-        |> Seq.map (fun tableName ->
-            sprintf
-                "delete from %s where %s and row_id = %s.\"id\"%s;"
-                tableName
-                (rootCondition table.Ref)
-                row
-                extraCondition)
+        |> Seq.map (fun tableName -> sprintf "delete from %s where %s%s;" tableName (rootCondition table.Ref) condition)
         |> String.concat "\n    "
 
     let fieldBlock (field: TimeField) =
         let column = field.ColumnName.ToSQLString()
 
-        let typeCondition =
-            if table.HasSubEntities then
-                sprintf "new.%s = %s and " (sqlFunSubEntity.ToSQLString()) (sqlString field.TypeName)
-            else
-                ""
+        let condition =
+            match typeCondition "new" table field with
+            | None -> ""
+            | Some check -> sprintf "%s and " check
 
         let values =
             field.Triggers
             |> Seq.map (fun trigger ->
                 sprintf
-                    "(%s, new.\"id\", greatest(%s, transaction_timestamp()), null, 0, null)"
-                    (taskConstants table field trigger)
-                    (dueExpression (sprintf "new.%s" column) trigger))
+                    "(%s, %s, new.%s, greatest(new.%s - %s, transaction_timestamp()), null, 0, null)"
+                    (triggerValues field trigger)
+                    (rootValues table.Ref)
+                    idColumn
+                    column
+                    (offsetInterval trigger))
             |> String.concat ",\n      "
 
-        $"""  if {typeCondition}(tg_op = 'INSERT' or new.{column} is distinct from old.{column}) then
+        $"""  if {condition}(tg_op = 'INSERT' or new.{column} is distinct from old.{column}) then
     if tg_op = 'UPDATE' then
-    {deleteTasks "new" (sprintf " and field_name = %s" (sqlString field.FieldName))}
+    {deleteTasks (sprintf " and row_id = new.%s and field_name = %s" idColumn (sqlString field.FieldName))}
     end if;
     if new.{column} is not null then
       insert into {queueTableName} ({taskColumns})
       values
       {values}
-      on conflict (trigger_schema, trigger_entity_schema, trigger_entity_name, trigger_name, event_entity_schema, event_entity_name, row_id, field_name)
+      on conflict ({taskKeyColumns})
       do update set offset_value = excluded.offset_value, offset_unit = excluded.offset_unit, due_at = excluded.due_at, locked_until = null, attempts = 0, last_error = null;
     end if;
   end if;"""
@@ -156,7 +191,7 @@ let private triggerFunctionBody (table: TimeTable) =
     $"""
 begin
   if tg_op = 'DELETE' then
-    {deleteTasks "old" ""}
+    {deleteTasks (sprintf " and row_id = old.%s" idColumn)}
     return null;
   end if;
 {fieldBlocks}
@@ -164,10 +199,8 @@ begin
 end
 """
 
-/// `userLayout` contains the entities whose tables are managed by the usual migrations.
-let buildTimeTriggersMeta (layout: Layout) (userLayout: Layout) (triggers: MergedTriggers) : SQL.DatabaseMeta =
+let buildTimeTriggersMeta (timeTriggers: TimeTriggers) : SQL.DatabaseMeta =
     let buildOne (table: TimeTable) : SQL.DatabaseMeta =
-        let functionName = SQL.SQLName(functionPrefix + table.Root.HashName)
         let functionKey = sprintf "%s%O__%O" functionPrefix table.Ref.Schema table.Ref.Name
 
         let functionDefinition =
@@ -184,149 +217,200 @@ let buildTimeTriggersMeta (layout: Layout) (userLayout: Layout) (triggers: Merge
             |> Seq.distinct
             |> Seq.toArray
 
-        let triggerDefinition =
-            { IsConstraint = None
-              Order = SQL.TOAfter
-              Events = [| SQL.TEInsert; SQL.TEDelete; SQL.TEUpdate(Some columns) |]
-              Mode = SQL.TMEachRow
-              Condition = None
-              FunctionName =
-                { Schema = Some(compileName table.Ref.Schema)
-                  Name = functionName }
-              FunctionArgs = [||] }
-            : SQL.TriggerDefinition
+        let makeTrigger prefix mode events =
+            let definition =
+                { IsConstraint = None
+                  Order = SQL.TOAfter
+                  Events = events
+                  Mode = mode
+                  Condition = None
+                  FunctionName = table.FunctionRef
+                  FunctionArgs = [||] }
+                : SQL.TriggerDefinition
 
-        let triggerName = SQL.SQLName(sprintf "02_time_trigger__%s" table.Root.HashName)
+            let key = sprintf "%s%O__%O" prefix table.Ref.Schema table.Ref.Name
+            (SQL.SQLName(sprintf "02_%s%s" prefix table.Root.HashName), (Set.singleton key, definition))
 
         let tableObjects =
             { SQL.emptyTableObjectsMeta with
-                Triggers = Map.singleton triggerName (Set.singleton functionKey, triggerDefinition) }
+                Triggers =
+                    Map.ofList
+                        [ makeTrigger
+                              "time_trigger__"
+                              SQL.TMEachRow
+                              [| SQL.TEInsert; SQL.TEDelete; SQL.TEUpdate(Some columns) |] ] }
 
         let schema =
             { Relations = Map.singleton (compileName table.Ref.Name) (SQL.OMTable tableObjects)
-              Functions = Map.singleton functionName (Set.singleton functionKey, Map.singleton [||] functionDefinition) }
+              Functions =
+                Map.singleton table.FunctionRef.Name (Set.singleton functionKey, Map.singleton [||] functionDefinition) }
             : SQL.SchemaMeta
 
         { SQL.emptyDatabaseMeta with
             Schemas = Map.singleton (compileName table.Ref.Schema) (Set.empty, schema) }
 
-    getTimeTables layout triggers
-    |> Seq.filter (fun table -> Option.isSome (userLayout.FindEntity table.Ref))
+    timeTriggers.Tables
     |> Seq.map buildOne
     |> Seq.fold SQL.unionDatabaseMeta SQL.emptyDatabaseMeta
 
-let private changesTimeTriggers (operation: SQL.SchemaOperation) =
-    let isTimeFunction (func: SQL.SchemaObject) =
-        (string func.Name).StartsWith functionPrefix
+let private changedTimeFunctions (migration: MigrationPlan) : Set<string> =
+    migration
+    |> Seq.mapMaybe (function
+        | SQL.SOCreateOrReplaceFunction(func, _, _)
+        | SQL.SODropFunction(func, _) when (string func.Name).StartsWith functionPrefix -> Some(func.ToSQLString())
+        | _ -> None)
+    |> Set.ofSeq
 
-    match operation with
-    | SQL.SOCreateOrReplaceFunction(func, _, _) -> isTimeFunction func
-    | SQL.SODropFunction(func, _) -> isTimeFunction func
-    | _ -> false
+/// Deletes tasks of removed definitions. Fired rows are kept while the trigger and the field exist,
+/// so that a time field that is turned off and on again does not repeat old runs.
+let private deleteStaleTasks (query: QueryConnection) (timeTriggers: TimeTriggers) cancellationToken : Task =
+    task {
+        let definitions =
+            seq {
+                for table in timeTriggers.Tables do
+                    for field in table.Fields do
+                        for trigger in field.Triggers do
+                            yield taskDefinition field trigger
+            }
+            |> Set.ofSeq
+
+        let deleteWhere (tableName: string) (isStale: TaskDefinition -> bool) =
+            task {
+                let decode =
+                    Array.map (function
+                        | SQL.VString value -> value
+                        | value -> failwithf "Invalid time trigger task key: %O" value)
+                    >> parseTaskDefinition
+
+                let! existing =
+                    query.ExecuteQuery
+                        (sprintf "select distinct %s from %s" definitionColumns tableName)
+                        Map.empty
+                        cancellationToken
+                    <| fun _ rows -> task { return! rows.Select(decode).ToArrayAsync(cancellationToken) }
+
+                let stale = Array.filter isStale existing
+
+                if not (Array.isEmpty stale) then
+                    let keys =
+                        stale |> Seq.map (definitionValues >> sprintf "(%s)") |> String.concat ", "
+
+                    let q = sprintf "delete from %s where (%s) in (%s)" tableName definitionColumns keys
+
+                    let! _ = query.ExecuteNonQuery q Map.empty cancellationToken
+                    ()
+            }
+
+        do! deleteWhere queueTableName (fun def -> not (Set.contains def definitions))
+        do! deleteWhere firedTableName (timeTriggers.Exists >> not)
+    }
 
 let private syncField (query: QueryConnection) (table: TimeTable) (field: TimeField) cancellationToken : Task =
     task {
         let column = sprintf "t.%s" (field.ColumnName.ToSQLString())
+        let tableName = (compileResolvedEntityRef table.Ref).ToSQLString()
 
         let rowCondition =
-            if table.HasSubEntities then
-                sprintf "%s is not null and t.%s = %s" column (sqlFunSubEntity.ToSQLString()) (sqlString field.TypeName)
-            else
-                sprintf "%s is not null" column
+            match typeCondition "t" table field with
+            | None -> sprintf "%s is not null" column
+            | Some check -> sprintf "%s is not null and %s" column check
 
-        for trigger in field.Triggers do
-            let triggerRef = triggerRefForEvent field.EventEntity trigger
-            let due = dueExpression column trigger
+        let fieldCondition =
+            sprintf
+                "q.event_entity_schema = %s and q.event_entity_name = %s and q.field_name = %s"
+                (sqlString field.EventEntity.Schema)
+                (sqlString field.EventEntity.Name)
+                (sqlString field.FieldName)
 
-            let taskCondition =
-                [ ("trigger_schema", string triggerRef.Schema)
-                  ("trigger_entity_schema", string triggerRef.Entity.Schema)
-                  ("trigger_entity_name", string triggerRef.Entity.Name)
-                  ("trigger_name", string triggerRef.Name)
-                  ("event_entity_schema", string field.EventEntity.Schema)
-                  ("event_entity_name", string field.EventEntity.Name)
-                  ("field_name", string field.FieldName) ]
-                |> Seq.map (fun (name, value) -> sprintf "%s = %s" name (sqlString value))
-                |> String.concat " and "
+        let triggers =
+            field.Triggers
+            |> Seq.map (fun trigger -> sprintf "(%s, %s)" (triggerValues field trigger) (offsetInterval trigger))
+            |> String.concat ", "
+            |> fun values -> sprintf "(values %s) as v(%s, offset_value, offset_unit, shift)" values definitionColumns
 
-            let queries =
-                [ $"""delete from {queueTableName}
-where {taskCondition} and row_id not in (select t."id" from {table.TableName} as t where {rowCondition})"""
-                  // Failed and running tasks keep their own schedule. Overdue ones are about to run anyway.
-                  $"""update {queueTableName} as q
+        let definitionKey (alias: string) =
+            taskDefinitionColumns
+            |> Seq.map (sprintf "%s.%s" alias)
+            |> String.concat ", "
+            |> sprintf "array[%s]"
+
+        // Compared as a whole: the planner takes separate conditions for independent, expects a single row
+        // and rescans all tasks of the trigger for every row of the table.
+        let sameTask (alias: string) =
+            sprintf "%s.row_id = t.%s and %s = %s" alias idColumn (definitionKey alias) (definitionKey "v")
+
+        let due = sprintf "%s - v.shift" column
+
+        let triggerColumns =
+            Array.append taskDefinitionColumns [| "offset_value"; "offset_unit" |]
+            |> Seq.map (sprintf "v.%s")
+            |> String.concat ", "
+
+        // Anti-joins are written as outer joins: PostgreSQL rescans big `not in` subqueries for every row,
+        // and PGRust does not support correlated ones.
+        let queries =
+            [ $"""delete from {queueTableName}
+where id in (
+  select q.id
+  from {queueTableName} as q
+  left join {tableName} as t on t.{idColumn} = q.row_id and {rowCondition}
+  where {fieldCondition} and t.{idColumn} is null
+)"""
+              // Failed and running tasks keep their own schedule. Overdue ones are about to run anyway.
+              $"""update {queueTableName} as q
 set due_at = greatest({due}, transaction_timestamp()),
-    offset_value = {SQL.renderSqlInt trigger.OnTimeOffsetValue},
-    offset_unit = {sqlString trigger.OnTimeOffsetUnit}
-from {table.TableName} as t
-where {taskCondition} and q.row_id = t."id" and {rowCondition}
+    offset_value = v.offset_value,
+    offset_unit = v.offset_unit
+from {tableName} as t, {triggers}
+where {sameTask "q"} and {rowCondition}
   and q.attempts = 0 and q.locked_until is null
   and {due} <> q.due_at
   and ({due} > transaction_timestamp() or q.due_at > transaction_timestamp())"""
-                  // Rows with a missed time are skipped on purpose: running all of them at once would be a surprise.
-                  $"""insert into {queueTableName} ({taskColumns})
-select {taskConstants table field trigger}, t."id", {due}, null, 0, null
-from {table.TableName} as t
+              // Rows with a missed time are skipped on purpose: running all of them at once would be a surprise.
+              $"""insert into {queueTableName} ({taskColumns})
+select {triggerColumns}, {rootValues table.Ref}, t.{idColumn}, {due}, null, 0, null
+from {tableName} as t
+cross join {triggers}
+left join {queueTableName} as q on {sameTask "q"}
+left join {firedTableName} as f on {sameTask "f"}
 where {rowCondition} and {due} > transaction_timestamp()
-  and t."id" not in (select row_id from {queueTableName} where {taskCondition})
-  and t."id" not in (select row_id from {firedTableName} where {taskCondition})""" ]
+  and q.id is null and f.id is null""" ]
 
-            for q in queries do
-                let! _ = query.ExecuteNonQuery q Map.empty cancellationToken
-                ()
+        for q in queries do
+            let! _ = query.ExecuteNonQuery q Map.empty cancellationToken
+            ()
     }
 
 /// Brings the queue in line with the triggers and the data after `migration` has changed the SQL triggers.
-let syncTimeTriggerTasks
+let private syncTimeTriggerTasks
     (query: QueryConnection)
-    (layout: Layout)
-    (userLayout: Layout)
-    (triggers: MergedTriggers)
+    (timeTriggers: TimeTriggers)
     (migration: MigrationPlan)
+    (isInitial: bool)
     (cancellationToken: CancellationToken)
     : Task =
     task {
-        if Array.exists changesTimeTriggers migration then
-            let tables =
-                getTimeTables layout triggers
-                |> Array.filter (fun table -> Option.isSome (userLayout.FindEntity table.Ref))
+        let changed = changedTimeFunctions migration
 
-            let definitions =
-                seq {
-                    for table in tables do
-                        for field in table.Fields do
-                            for trigger in field.Triggers do
-                                let ref = triggerRefForEvent field.EventEntity trigger
+        if isInitial || not (Set.isEmpty changed) then
+            do! deleteStaleTasks query timeTriggers cancellationToken
 
-                                yield
-                                    [ string ref.Schema
-                                      string ref.Entity.Schema
-                                      string ref.Entity.Name
-                                      string ref.Name
-                                      string field.EventEntity.Schema
-                                      string field.EventEntity.Name
-                                      string field.FieldName ]
-                                    |> Seq.map sqlString
-                                    |> String.concat ", "
-                                    |> sprintf "(%s)"
-                }
-                |> Seq.toArray
+            for table in timeTriggers.Tables do
+                if Set.contains (table.FunctionRef.ToSQLString()) changed then
+                    for field in table.Fields do
+                        do! syncField query table field cancellationToken
+    }
 
-            let staleCondition =
-                if Array.isEmpty definitions then
-                    ""
-                else
-                    definitions
-                    |> String.concat ", "
-                    |> sprintf
-                        " where (trigger_schema, trigger_entity_schema, trigger_entity_name, trigger_name, event_entity_schema, event_entity_name, field_name) not in (%s)"
-
-            let! _ =
-                query.ExecuteNonQuery
-                    (sprintf "delete from %s%s" queueTableName staleCondition)
-                    Map.empty
-                    cancellationToken
-
-            for table in tables do
-                for field in table.Fields do
-                    do! syncField query table field cancellationToken
+/// Migrates user tables and the queue of time triggers together.
+/// The initial migration always cleans the queue: it may contain tasks from older versions.
+let migrateUserDatabase
+    (query: QueryConnection)
+    (timeTriggers: TimeTriggers)
+    (migration: MigrationPlan)
+    (isInitial: bool)
+    (cancellationToken: CancellationToken)
+    : Task =
+    task {
+        do! migrateDatabase query migration cancellationToken
+        do! syncTimeTriggerTasks query timeTriggers migration isInitial cancellationToken
     }
