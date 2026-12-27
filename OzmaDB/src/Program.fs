@@ -431,16 +431,14 @@ let private setupResponseCompression (webAppBuilder: WebApplicationBuilder) =
     // Compression happens on the request thread while the response is written, so on large
     // payloads the level is a direct latency trade-off; `ozmaDB.compressionLevel` makes it
     // tunable without a rebuild.
+    let ozmadbSection = webAppBuilder.Configuration.GetSection("OzmaDB")
+
     let level =
-        match
-            webAppBuilder.Configuration
-                .GetSection("OzmaDB")
-                .GetValue("CompressionLevel", "optimal")
-        with
-        | "fastest" -> CompressionLevel.Fastest
+        match (string ozmadbSection.["CompressionLevel"]).ToLowerInvariant() with
         | "smallest" -> CompressionLevel.SmallestSize
         | "none" -> CompressionLevel.NoCompression
-        | _ -> CompressionLevel.Optimal
+        // Fails on unknown values.
+        | _ -> ozmadbSection.GetValue("CompressionLevel", CompressionLevel.Optimal)
 
     let configureBrotli (options: BrotliCompressionProviderOptions) = options.Level <- level
 
