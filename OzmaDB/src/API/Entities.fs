@@ -23,6 +23,7 @@ open OzmaDB.Triggers.Run
 open OzmaDB.Triggers.Time
 open OzmaDB.Permissions.Source
 open OzmaDB.Permissions.Types
+open OzmaDB.Operations.Changes
 open OzmaDB.Operations.Entity
 open OzmaDB.Operations.Command
 open OzmaDB.API.Types
@@ -170,33 +171,7 @@ type EntitiesAPI(api: IOzmaDBAPI) =
         | None -> ()
         | Some maxSize -> ctx.ScheduleBeforeCommit "check_max_size" checkSizeQuota
 
-    // Foreign-key actions run inside PostgreSQL and don't pass through DeleteEntry.
-    let markCascades entityRef =
-        let visited = System.Collections.Generic.HashSet<ResolvedEntityRef>()
-
-        let invalidate entityRef =
-            match ctx.Layout.FindEntity entityRef with
-            | Some entity -> ctx.Changes.Invalidate entity.Root
-            | None -> ()
-
-        let rec visit entityRef =
-            if visited.Add entityRef then
-                match ctx.Layout.FindEntity entityRef with
-                | None -> ()
-                | Some entity ->
-                    for child in Map.keys entity.Children do
-                        visit child
-
-                    for KeyValue(field, action) in entity.ReferencingFields do
-                        match action with
-                        | RDACascade ->
-                            invalidate field.Entity
-                            visit field.Entity
-                        | RDASetNull
-                        | RDASetDefault -> invalidate field.Entity
-                        | RDANoAction -> ()
-
-        visit entityRef
+    let markCascades = invalidateCascades ctx.Layout ctx.Changes
 
     let shouldElevateTrigger (ref: TriggerRef) =
         match rctx.User.Effective.Type with

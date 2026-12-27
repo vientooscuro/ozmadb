@@ -63,6 +63,34 @@ type ChangeSet(watched: ResolvedEntityRef -> Set<SQL.ColumnName> option) =
         lock pending (fun () ->
             [| for KeyValue(root, rows) in pending -> root, Option.map (fun (r: ResizeArray<_>) -> r.ToArray()) rows |])
 
+// Foreign-key actions run inside PostgreSQL, so deleted rows of other entities are never captured.
+let invalidateCascades (layout: Layout) (changes: ChangeSet) (entityRef: ResolvedEntityRef) =
+    let visited = HashSet<ResolvedEntityRef>()
+
+    let invalidate entityRef =
+        match layout.FindEntity entityRef with
+        | Some entity -> changes.Invalidate entity.Root
+        | None -> ()
+
+    let rec visit entityRef =
+        if visited.Add entityRef then
+            match layout.FindEntity entityRef with
+            | None -> ()
+            | Some entity ->
+                for child in Map.keys entity.Children do
+                    visit child
+
+                for KeyValue(field, action) in entity.ReferencingFields do
+                    match action with
+                    | RDACascade ->
+                        invalidate field.Entity
+                        visit field.Entity
+                    | RDASetNull
+                    | RDASetDefault -> invalidate field.Entity
+                    | RDANoAction -> ()
+
+    visit entityRef
+
 // Keep internal keys out of API results. Their positions follow the ordinary returning columns.
 type Capture =
     { Columns: SQL.SelectedColumn[]

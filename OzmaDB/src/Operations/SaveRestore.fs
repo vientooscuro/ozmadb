@@ -1276,12 +1276,13 @@ let private restoreCustomEntity
 
 type SchemaCustomEntities = Map<SchemaName, CustomEntitiesMap>
 
+// Returns the entities which had their rows rewritten.
 let restoreCustomEntities
     (layout: Layout)
     (connection: DatabaseTransaction)
     (allEntitiesMap: SchemaCustomEntities)
     (cancellationToken: CancellationToken)
-    : Task =
+    : Task<ResolvedEntityRef[]> =
     task {
         let restoredSchemas = allEntitiesMap |> Map.keys |> Seq.map string |> Seq.toArray
 
@@ -1322,14 +1323,25 @@ let restoreCustomEntities
                 raisefUserWithInner RestoreSchemaException e "In schema %O" srcSchemaName
 
         let insertAndUpdate entityRef =
-            allEntitiesMap |> Map.toSeq |> Seq.collectTask (insertAndUpdateSchema entityRef)
+            task {
+                let! actions = allEntitiesMap |> Map.toSeq |> Seq.collectTask (insertAndUpdateSchema entityRef)
+                return actions |> Seq.map (fun action -> struct (entityRef, action))
+            }
 
         let! deleteActions =
             layout.SaveRestoredEntities
             |> Seq.filter (fun entityRef -> entityRef.Schema <> funSchema)
             |> Seq.collectTask insertAndUpdate
 
-        do! deleteActions |> Seq.rev |> Seq.iterTask (fun action -> action ())
+        let deleteActions = Seq.toArray deleteActions
+
+        do! deleteActions |> Seq.rev |> Seq.iterTask (fun (struct (_, action)) -> action ())
+
+        return
+            deleteActions
+            |> Seq.map (fun (struct (entityRef, _)) -> entityRef)
+            |> Seq.distinct
+            |> Seq.toArray
     }
 
 let saveSchema
