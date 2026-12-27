@@ -205,31 +205,13 @@ let private resultMetaColumn (expr: SQL.ValueExpr) : ResultMetaColumn =
     { Expression = expr
       Info = emptyColumnMetaInfo }
 
-let private viewReferenceAttributeName = OzmaQLName "view_reference"
-let private linkAttributeName = OzmaQLName "link"
+// `id @{ main_pun = true }` adds the main field of the entity as a pun, like references have.
+let private mainPunAttributeName = OzmaQLName "main_pun"
 
-let private outputAttributeNames (attrName: AttributeName) : AttributeName[] =
-    if attrName = viewReferenceAttributeName then
-        [| attrName; linkAttributeName |]
-    else
-        [| attrName |]
-
-let private forceSingleRowAttribute (attrName: AttributeName) (attr: ResolvedBoundAttribute) =
-    // `view_reference = &schema.view` is a static column-level hint, even if dependency was omitted.
-    attrName = viewReferenceAttributeName
-    && match attr.Expression with
-       | BAExpr(FEValue(FUserViewRef _)) -> true
-       | _ -> false
-
-let private getSingleRowAttributeExpr
-    (attrName: AttributeName)
-    (attr: ResolvedBoundAttribute)
-    (expr: SQL.ValueExpr)
-    : SQL.ValueExpr option =
-    if attr.Dependency = DSPerRow && not (forceSingleRowAttribute attrName attr) then
-        None
-    else
-        Some expr
+let private hasMainPun (attributes: ResolvedBoundAttributesMap) =
+    match Map.tryFind mainPunAttributeName attributes with
+    | Some { Expression = BAExpr(FEValue(FBool true)) } -> true
+    | _ -> false
 
 // Expressions are not fully assembled right away. Instead we build SELECTs with no selected columns
 // and this record in `extra`. During first pass through a union expression we collect signatures
@@ -2464,9 +2446,7 @@ type private QueryCompiler
             let (newPaths, resultColumn) = compileColumnResult ctx paths flags.IsTopLevel result
             paths <- newPaths
 
-            let hasViewReferenceAttribute =
-                Map.containsKey viewReferenceAttributeName result.Attributes
-                || Map.containsKey linkAttributeName result.Attributes
+            let hasMainPun = hasMainPun result.Attributes
 
             let getDefaultAttributes
                 (updateEntityRef: LinkedBoundFieldRef -> LinkedBoundFieldRef)
@@ -2496,23 +2476,24 @@ type private QueryCompiler
                                 compileBoundAttributeExpr ctx paths (FERef resultRef) converted
 
                             let mapping = boundAttributeToMapping attr.Attribute.Value.Expression
+                            let attrCol = CCCellAttribute name
                             paths <- newPaths
 
                             let info =
                                 { Mapping = mapping
                                   Dependency = attr.Attribute.Value.Dependency
                                   Internal = attr.Attribute.Value.Internal
-                                  SingleRow = getSingleRowAttributeExpr name attr.Attribute.Value compiled
+                                  SingleRow =
+                                    if attr.Attribute.Value.Dependency = DSPerRow then
+                                        None
+                                    else
+                                        Some compiled
                                   ValueType = None }
 
                             let ret = { Expression = compiled; Info = info }
+                            Some(attrCol, ret)
 
-                            Some(
-                                outputAttributeNames name
-                                |> Seq.map (fun outputName -> (CCCellAttribute outputName, ret))
-                            )
-
-                    attrs |> Map.toSeq |> Seq.mapMaybe makeDefaultAttr |> Seq.collect id
+                    attrs |> Map.toSeq |> Seq.mapMaybe makeDefaultAttr
 
             let getDefaultArgumentAttributes (argExpr: ResolvedFieldExpr) (argInfo: CompiledArgument) =
                 let makeArgumentAttributeColumn (name: AttributeName, attr: ResolvedBoundAttribute) =
@@ -2618,7 +2599,7 @@ type private QueryCompiler
                             let (newPaths, punExpr) = compileLinkedFieldRef ctx paths punRef
                             paths <- newPaths
                             Seq.singleton (CCPun, resultMetaColumn punExpr)
-                        | _ when hasViewReferenceAttribute && finalRef.Name = funId ->
+                        | _ when hasMainPun && finalRef.Name = funId ->
                             Seq.singleton (CCPun, resultMetaColumn <| makeSystemColumn funMain)
                         | _ -> Seq.empty
 
@@ -2765,7 +2746,7 @@ type private QueryCompiler
 
                                     paths <- newPaths
                                     expr
-                                | _ when hasViewReferenceAttribute && info.Ref.Name = funId ->
+                                | _ when hasMainPun && info.Ref.Name = funId ->
                                     let mainArrow = { Name = funMain; AsRoot = false }
                                     let newName = getFieldName fieldInfo fieldRef.Name
 
@@ -3026,6 +3007,8 @@ type private QueryCompiler
         paths <- newPaths
 
         let compileAttr (attrName, attr: ResolvedBoundAttribute) =
+            let attrCol = CCCellAttribute attrName
+
             let (newPaths, ret) =
                 compileBoundAttributeExpr
                     (attributeContext isTopLevel attr.Dependency ctx)
@@ -3039,16 +3022,14 @@ type private QueryCompiler
                 { Mapping = mapping
                   Dependency = attr.Dependency
                   Internal = attr.Internal
-                  SingleRow = getSingleRowAttributeExpr attrName attr ret
+                  SingleRow = if attr.Dependency = DSPerRow then None else Some ret
                   ValueType = None }
 
             paths <- newPaths
             let ret = { Expression = ret; Info = info }
+            (attrCol, ret)
 
-            outputAttributeNames attrName
-            |> Seq.map (fun outputName -> (CCCellAttribute outputName, ret))
-
-        let attrs = result.Attributes |> Map.toSeq |> Seq.collect compileAttr |> Map.ofSeq
+        let attrs = result.Attributes |> Map.toSeq |> Seq.map compileAttr |> Map.ofSeq
 
         let name =
             match result.TryToName() with
