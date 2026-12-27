@@ -19,4 +19,7 @@ OZMADB_TEST_AUTH_URL=http://127.0.0.1:5099 uv run --with pytest --with httpx --w
     --with "websockets>=12" pytest tests/realtime/test_auth.py
 ```
 
+Restart the server before every run: each run has a new signing key and the server caches the old one. Stop it before
+running the worker tests on the same database, as its outbox worker has HTTP disabled.
+
 `feeds.fsx` checks sharing and eviction of feeds with `dotnet fsi --lib:<host build output> tests/realtime/feeds.fsx`.

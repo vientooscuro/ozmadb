@@ -50,7 +50,12 @@ type private Ticket =
     { Feed: Feed
       Owner: string
       Expires: DateTimeOffset
-      Read: string -> string -> (IOzmaDBAPI -> Task<HttpJobResponse>) -> CancellationToken -> Task<unit> }
+      Read:
+          string
+              -> string
+              -> ((unit -> Task<bool>) -> IOzmaDBAPI -> Task<HttpJobResponse>)
+              -> CancellationToken
+              -> Task<unit> }
 
 // The browser cannot attach the API's Authorization header to a WebSocket upgrade.
 let private tickets = Dictionary<string, Ticket>()
@@ -373,14 +378,23 @@ let private share
                 return! compute ()
     }
 
-[<Struct>]
+// Hard limits of one subscription. Each message replaces the subscription of its socket.
+let private maxCursors = 256
+let private maxTopics = 1800
+
+// A read limit unit pays for this many queries of one refresh.
+let private queriesPerReadUnit = 16
+
+// `Snapshot` has the revisions of a successful refresh.
 type private Frame =
     { Json: string
-      Successor: string option }
+      Successor: string option
+      Snapshot: Snapshot option }
 
 let private fallbackFrame (cursor: string) =
     { Json = JsonConvert.SerializeObject({| fallback = cursor |})
-      Successor = None }
+      Successor = None
+      Snapshot = None }
 
 let private isStale (current: Snapshot) (previous: Baseline) =
     previous.Snapshot.Schema = current.Schema
@@ -390,14 +404,40 @@ let private isStale (current: Snapshot) (previous: Baseline) =
            | Some latest -> latest < 0L || latest > rev
            | None -> false)
 
-// Raises on database errors. `failed` tells that the transaction may be aborted.
+let private revisionsOf (previous: Baseline) (current: Snapshot) =
+    previous.Snapshot.Topics
+    |> Map.map (fun key _ -> Map.tryFind key current.Topics |> Option.defaultValue -1L)
+
+// State of one `Read`, whose first unit has already been taken.
+type private ReadPass() =
+    member val Queries = 0 with get, set
+    member val AllowedQueries = queriesPerReadUnit with get, set
+    member val OutOfQuota = false with get, set
+    // The transaction may be aborted.
+    member val Failed = false with get, set
+
+let private reserveQuery (pass: ReadPass) (charge: unit -> Task<bool>) =
+    task {
+        if pass.Queries >= pass.AllowedQueries then
+            let! allowed = charge ()
+
+            if allowed then
+                pass.AllowedQueries <- pass.AllowedQueries + queriesPerReadUnit
+            else
+                pass.OutOfQuota <- true
+
+        return not pass.OutOfQuota
+    }
+
+// Raises on database errors.
 let private refreshOne
     (session: Ticket)
     (db: DatabaseState)
     (api: IOzmaDBAPI)
     (cursor: string)
     (previous: Baseline)
-    (failed: bool ref)
+    (pass: ReadPass)
+    (charge: unit -> Task<bool>)
     =
     task {
         let identity = scope api
@@ -413,19 +453,27 @@ let private refreshOne
 
         let compute () =
             task {
+                pass.Queries <- pass.Queries + 1
                 let basis = Some(previous.Snapshot, page)
 
                 match! api.UserViews.GetRealtimeView { req with Flags = flags } basis with
                 | Ok view when view.Entries.Info.Hash = previous.Hash -> return Some(advance previous identity view)
                 | Ok _ -> return None
                 | Error _ ->
-                    failed.Value <- true
+                    pass.Failed <- true
                     return None
+            }
+
+        let computeReserved () =
+            task {
+                match! reserveQuery pass charge with
+                | true -> return! compute ()
+                | false -> return None
             }
 
         let! change =
             match page with
-            | None -> compute ()
+            | None -> computeReserved ()
             | Some index ->
                 let topics = previous.Snapshot.Topics |> Map.keys |> Seq.toArray
 
@@ -440,7 +488,21 @@ let private refreshOne
                       Keys = index.Keys
                       Total = index.Total }
 
-                share db key previous api.Request.Context.CancellationToken compute
+                // Reserve outside of the shared work, others must not depend on this quota.
+                task {
+                    let isShared = fst (db.Recent.TryGetValue key) || inFlight.ContainsKey key
+
+                    let! allowed =
+                        if isShared then
+                            Task.FromResult true
+                        else
+                            reserveQuery pass charge
+
+                    if allowed then
+                        return! share db key previous api.Request.Context.CancellationToken compute
+                    else
+                        return None
+                }
 
         match change with
         | None -> return None
@@ -460,11 +522,13 @@ let private refreshOne
                 return
                     Some
                         { Json = json
-                          Successor = snapshot.Cursor }
+                          Successor = snapshot.Cursor
+                          Snapshot = Some snapshot }
     }
 
 // Refreshes all cursors of one language and theme in a single context. A failed refresh can abort
-// its transaction, so only then the remaining cursors continue in a new one.
+// its transaction, so only then the remaining cursors continue in a new one. Cursors left when the
+// read quota runs out get fallbacks.
 let private refreshBatch
     (logger: ILogger)
     (session: Ticket)
@@ -481,7 +545,7 @@ let private refreshBatch
         let next = ref 0
         let mutable running = true
 
-        let read (api: IOzmaDBAPI) =
+        let read (pass: ReadPass) (charge: unit -> Task<bool>) (api: IOzmaDBAPI) =
             task {
                 let mutable usable =
                     obj.ReferenceEquals(api.Request.Context.Realtime, session.Feed)
@@ -491,11 +555,10 @@ let private refreshBatch
                 while usable && next.Value < batch.Length do
                     let index = next.Value
                     let struct (cursor, previous) = batch.[index]
-                    let failed = ref false
                     next.Value <- index + 1
 
                     try
-                        match! refreshOne session db api cursor previous failed with
+                        match! refreshOne session db api cursor previous pass charge with
                         | Some frame -> frames.[index] <- cursor, frame
                         | None -> ()
                     with
@@ -505,22 +568,23 @@ let private refreshBatch
                         raise e
                     | e when not ct.IsCancellationRequested ->
                         logger.LogError(e, "Failed to refresh a realtime view {source}", previous.Request.Source)
-                        failed.Value <- true
+                        pass.Failed <- true
 
-                    usable <- not failed.Value
+                    usable <- not (pass.Failed || pass.OutOfQuota)
 
                 return jobJson ()
             }
 
         while running do
             let start = next.Value
+            let pass = ReadPass()
 
             try
-                do! session.Read first.Scope.Language first.Scope.Theme read ct
+                do! session.Read first.Scope.Language first.Scope.Theme (read pass) ct
             with e when not ct.IsCancellationRequested ->
                 logger.LogError(e, "Failed to refresh realtime views")
 
-            running <- next.Value > start && next.Value < batch.Length
+            running <- not pass.OutOfQuota && next.Value > start && next.Value < batch.Length
 
         return frames
     }
@@ -576,8 +640,8 @@ let private tryParseSubscription (message: string) =
         if
             isNull topics
             || isNull cursors
-            || cursors.Length > 256
-            || topics.Length > 1800
+            || cursors.Length > maxCursors
+            || topics.Length > maxTopics
             || not (Array.forall isId topics)
             || not (Array.forall isId cursors)
         then
@@ -657,6 +721,9 @@ let private stream
                 // One outstanding patch per cursor. The next subscription acknowledges
                 // application and compares its new baseline with the latest revisions.
                 let mutable sent: Map<string, string option> = Map.empty
+                // Revisions at which this connection has already answered a cursor. Removing the cursor
+                // from the subscription and adding it back must not repeat the query.
+                let answered = Dictionary<string, Map<string, int64>>()
 
                 try
                     try
@@ -688,7 +755,11 @@ let private stream
                                     match tryBaseline db cursor with
                                     | Some previous when (let name, _, _ = previous.Scope.Saved in name = session.Owner) ->
                                         if isStale snapshot previous then
-                                            stale.Add(struct (cursor, previous))
+                                            match answered.TryGetValue cursor with
+                                            | true, revisions when revisions = revisionsOf previous snapshot ->
+                                                sent <- Map.add cursor None sent
+                                                do! send (fallbackFrame cursor).Json
+                                            | _ -> stale.Add(struct (cursor, previous))
                                     | _ ->
                                         sent <- Map.add cursor None sent
                                         do! send (fallbackFrame cursor).Json
@@ -697,11 +768,20 @@ let private stream
                                 stale
                                 |> Seq.groupBy (fun (struct (_, previous)) ->
                                     struct (previous.Scope.Language, previous.Scope.Theme)) do
-                                let! frames = refreshBatch logger session db snapshot.Schema (Seq.toArray batch) ct
+                                let batch = Seq.toArray batch
+                                let! frames = refreshBatch logger session db snapshot.Schema batch ct
 
-                                for cursor, frame in frames do
+                                for struct (cursor, previous), (_, frame) in Seq.zip batch frames do
+                                    let refreshed = Option.defaultValue snapshot frame.Snapshot
+                                    answered.[cursor] <- revisionsOf previous refreshed
                                     sent <- Map.add cursor frame.Successor sent
                                     do! send frame.Json
+
+                            // Expired and acknowledged baselines can't be queried anyway.
+                            if answered.Count > 2 * maxCursors then
+                                for cursor in Seq.toArray answered.Keys do
+                                    if (tryBaseline db cursor).IsNone then
+                                        answered.Remove cursor |> ignore
 
                             if current.Cursors.Length > 0 then
                                 do! Task.Delay(150, ct)

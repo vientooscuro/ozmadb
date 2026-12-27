@@ -101,44 +101,120 @@ def test_other_region_is_refused(client):
     assert resp.json()["error"] == "invalidRegion"
 
 
-def test_one_wake_up_takes_one_read_from_quota(client):
-    writer = client()
-    reader = client("limited")
-    schema = "rta_" + uuid4().hex[:12]
+LIMIT = 9
 
-    def tx(*ops):
-        resp = writer.post("/transaction/", json={"operations": ops})
+
+class Notes:
+    """Creates views without spending the quota of the limited instance, which uses the same database."""
+
+    def __init__(self, client):
+        self.api = client()
+        self.schema = "rta_" + uuid4().hex[:12]
+        self.schema_id = self.tx(self.insert("public", "schemas", name=self.schema))
+        entity_id = self.tx(self.insert("public", "entities", name="notes", schema_id=self.schema_id))
+        self.tx(self.insert("public", "column_fields", entity_id=entity_id, name="note", type="string"))
+
+    def tx(self, op):
+        resp = self.api.post("/transaction/", json={"operations": [op]})
         assert resp.status_code == 200, resp.text
-        return resp.json()["results"]
+        return resp.json()["results"][0].get("id")
 
-    def insert(entity_schema, table, **fields):
-        return {"type": "insert", "entity": {"schema": entity_schema, "name": table}, "fields": fields}
+    def insert(self, schema, table, **fields):
+        return {"type": "insert", "entity": {"schema": schema, "name": table}, "fields": fields}
 
-    schema_id = tx(insert("public", "schemas", name=schema))[0]["id"]
-    try:
-        entity_id = tx(insert("public", "entities", name="notes", schema_id=schema_id))[0]["id"]
-        tx(insert("public", "column_fields", entity_id=entity_id, name="note", type="string"))
+    def add(self):
+        self.tx(self.insert(self.schema, "notes", note="new"))
 
-        # 6 reads here, one for the ticket and one for the refresh leave a single read of the 9 allowed.
-        views = []
-        for i in range(6):
-            body = {"query": f"select id, note, {i} as n from {schema}.notes order by id", "realtimeRows": True}
-            resp = reader.post("/views/anonymous/entries", json=body)
+    def views(self, count, same=False):
+        snapshots = []
+        for i in range(count):
+            query = f"select id, note, {0 if same else i} as n from {self.schema}.notes order by id"
+            resp = self.api.post("/views/anonymous/entries", json={"query": query, "realtimeRows": True})
             assert resp.status_code == 200, resp.text
-            views.append(resp.json()["realtime"])
+            snapshots.append(resp.json()["realtime"])
+        return snapshots
 
-        with open_socket(reader) as ws:
-            topics = {t for v in views for t in v["topics"]}
-            ws.send(json.dumps({"topics": list(topics), "cursors": [v["cursor"] for v in views]}))
-            ws.recv(timeout=10)
-            tx(insert(schema, "notes", note="new"))
-            patched = set()
-            while len(patched) < 6:
-                frame = json.loads(ws.recv(timeout=10))
-                assert "fallback" not in frame
-                if "patch" in frame:
-                    patched.add(frame["cursor"])
-        statuses = [reader.post("/views/realtime-ticket").status_code for _ in range(2)]
-        assert statuses == [200, 429]
-    finally:
-        tx({"type": "recursiveDelete", "entity": {"schema": "public", "name": "schemas"}, "id": schema_id})
+    def close(self):
+        entity = {"schema": "public", "name": "schemas"}
+        self.tx({"type": "recursiveDelete", "entity": entity, "id": self.schema_id})
+
+
+@pytest.fixture
+def notes(client):
+    notes = Notes(client)
+    yield notes
+    notes.close()
+
+
+def subscribe(ws, views):
+    topics = {t for v in views for t in v["topics"]}
+    ws.send(json.dumps({"topics": list(topics), "cursors": [v["cursor"] for v in views]}))
+    return json.loads(ws.recv(timeout=10))
+
+
+def refreshes(ws, count):
+    patched, fallbacks = {}, set()
+    while len(patched) + len(fallbacks) < count:
+        frame = json.loads(ws.recv(timeout=10))
+        if "fallback" in frame:
+            fallbacks.add(frame["fallback"])
+        elif "patch" in frame:
+            patched[frame["cursor"]] = frame["realtime"]
+    return patched, fallbacks
+
+
+def remaining(api):
+    count = 0
+    while api.post("/views/realtime-ticket").status_code == 200:
+        count += 1
+    return count
+
+
+@pytest.mark.parametrize("cursors, same, units", [(10, False, 1), (16, False, 1), (17, False, 2), (40, False, 3), (40, True, 1)])
+def test_refresh_cost_follows_queries(client, notes, cursors, same, units):
+    reader = client("limited")
+    views = notes.views(cursors, same)
+    with open_socket(reader) as ws:
+        subscribe(ws, views)
+        notes.add()
+        patched, fallbacks = refreshes(ws, cursors)
+        assert len(patched) == cursors and not fallbacks
+        assert remaining(reader) == LIMIT - 1 - units
+
+
+def test_exhausted_quota_falls_back_and_keeps_the_socket(client, notes):
+    reader = client("limited")
+    views = notes.views(40)
+    with open_socket(reader) as ws:
+        for _ in range(LIMIT - 3):
+            assert reader.post("/views/realtime-ticket").status_code == 200
+        subscribe(ws, views)
+        notes.add()
+        patched, fallbacks = refreshes(ws, 40)
+        assert (len(patched), len(fallbacks)) == (32, 8)
+
+        notes.add()
+        successors = list(patched.values())
+        subscribe(ws, successors)
+        assert refreshes(ws, 32) == ({}, {v["cursor"] for v in successors})
+        assert "schema" in subscribe(ws, [])
+
+
+def test_cursor_is_not_queried_twice_at_one_revision(client, notes):
+    reader = client("limited")
+    views = notes.views(3)
+    cursors = {v["cursor"] for v in views}
+    with open_socket(reader) as ws:
+        subscribe(ws, views)
+        notes.add()
+        assert set(refreshes(ws, 3)[0]) == cursors
+        for _ in range(LIMIT):
+            subscribe(ws, [])
+            subscribe(ws, views)
+            assert refreshes(ws, 3) == ({}, cursors)
+        # A new revision is worth a query again.
+        subscribe(ws, [])
+        notes.add()
+        subscribe(ws, views)
+        assert set(refreshes(ws, 3)[0]) == cursors
+        assert remaining(reader) == LIMIT - 1 - 2

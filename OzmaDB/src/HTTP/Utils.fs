@@ -887,6 +887,7 @@ type HttpJobUtils
 
     // Capture only identity and routing data, never the request or its database context.
     // `f` doesn't run when the instance, the user or the read quota no longer allow it.
+    // One unit of the quota is taken beforehand, `f` can take more with its second argument.
     member _.RealtimeReader(ctx: HttpContext) =
         let instanceName = getInstanceName ctx
         let clientId = rateLimitClientId readRateLimitPrefix ctx
@@ -902,10 +903,13 @@ type HttpJobUtils
                     match resolveInstanceContext inst user with
                     | Error _ -> ()
                     | Ok ictx ->
-                        let! allowed = rateLimiter.AllowWithoutResponse(clientId, inst.ReadRateLimitsPerUser, ct)
+                        let charge () =
+                            rateLimiter.AllowWithoutResponse(clientId, inst.ReadRateLimitsPerUser, ct)
+
+                        let! allowed = charge ()
 
                         if allowed then
-                            let! _ = runWithApi false ictx language theme f ct
+                            let! _ = runWithApi false ictx language theme (f charge) ct
                             ()
             }
 
