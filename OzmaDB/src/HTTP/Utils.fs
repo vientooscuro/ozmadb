@@ -780,8 +780,13 @@ type HttpJobUtils
                             return! f (OzmaDBAPI rctx)
                         }
 
-                    let! res = limitRequestTime ictx.Instance proceed cancellationToken
-                    result <- Some res
+                    try
+                        let! res = limitRequestTime ictx.Instance proceed cancellationToken
+                        result <- Some res
+                    with :? ConcurrentUpdateException as e when
+                        attempt < maxConcurrentRetries && not dbCtx.HasExternalEffects ->
+                        dbCtx.DiscardEvents()
+                        reraise' e
                 with
                 | :? ConcurrentUpdateException as e ->
                     let hasExternalEffects =

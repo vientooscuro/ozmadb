@@ -151,6 +151,8 @@ let instanceIsInitialized (conn: DatabaseTransaction) =
         return stateCount > 0
     }
 
+let private maxPendingEvents = 1000
+
 [<NoEquality; NoComparison>]
 type ContextCacheParams =
     { LoggerFactory: ILoggerFactory
@@ -1025,6 +1027,13 @@ for insert into
                 let mutable cancellationToken = initialCancellationToken
                 let mutable commitCancellationToken = initialCancellationToken
                 let mutable hasExternalEffects = false
+                let pendingEvents = System.Collections.Generic.List<EventEntry>()
+
+                let flushEvents () =
+                    for event in pendingEvents do
+                        cacheParams.EventLogger.WriteEvent(cacheParams.ConnectionString, event)
+
+                    pendingEvents.Clear()
 
                 let migrate () =
                     task {
@@ -1653,7 +1662,13 @@ for insert into
                             resolveAnonymousView isPrivileged homeSchema query
 
                         member this.WriteEvent event =
-                            cacheParams.EventLogger.WriteEvent(cacheParams.ConnectionString, event)
+                            pendingEvents.Add(event)
+
+                            // Bounds the memory used by a long job.
+                            if pendingEvents.Count >= maxPendingEvents then
+                                flushEvents ()
+
+                        member this.DiscardEvents() = pendingEvents.Clear()
 
                         member this.SetAPI api = setAPI api
 
@@ -1665,6 +1680,8 @@ for insert into
 
                         member this.Dispose() =
                             if not isDisposed then
+                                flushEvents ()
+
                                 if jsEngine.IsValueCreated then
                                     jsEngine.Value.ResetAPI()
 
@@ -1678,6 +1695,8 @@ for insert into
                         member this.DisposeAsync() =
                             task {
                                 if not isDisposed then
+                                    flushEvents ()
+
                                     if jsEngine.IsValueCreated then
                                         jsEngine.Value.ResetAPI()
 
