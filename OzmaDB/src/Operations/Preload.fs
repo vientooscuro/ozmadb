@@ -17,6 +17,7 @@ open OzmaDB.SQL.Meta
 open OzmaDB.SQL.Migration
 open OzmaDB.OzmaQL.AST
 open OzmaDB.OzmaQL.Resolve
+open OzmaDB.Objects.Types
 open OzmaDB.Layout.System
 open OzmaDB.Layout.Types
 open OzmaDB.Layout.Schema
@@ -274,8 +275,12 @@ let filterUserMeta (preload: Preload) (meta: SQL.DatabaseMeta) =
       Extensions = meta.Extensions }
     : SQL.DatabaseMeta
 
-let buildFullLayoutMeta (layout: Layout) (subLayout: Layout) : LayoutAssertions * SQL.DatabaseMeta =
-    let meta1 = buildLayoutMeta layout subLayout
+let buildFullLayoutMeta
+    (mainFieldSearchIndexes: bool)
+    (layout: Layout)
+    (subLayout: Layout)
+    : LayoutAssertions * SQL.DatabaseMeta =
+    let meta1 = buildLayoutMeta mainFieldSearchIndexes layout subLayout
     let assertions = buildAssertions layout subLayout
     let meta2 = buildAssertionsMeta layout assertions
     let meta = SQL.unionDatabaseMeta meta1 meta2
@@ -283,11 +288,14 @@ let buildFullLayoutMeta (layout: Layout) (subLayout: Layout) : LayoutAssertions 
 
 /// Wanted state of user tables. Building it requires the time triggers, as a migration would drop them otherwise.
 let buildUserLayoutMeta
+    (mainFieldSearchIndexes: bool)
     (layout: Layout)
     (userLayout: Layout)
     (timeTriggers: TimeTriggers)
     : LayoutAssertions * SQL.DatabaseMeta =
-    let (assertions, meta) = buildFullLayoutMeta layout userLayout
+    let (assertions, meta) =
+        buildFullLayoutMeta mainFieldSearchIndexes layout userLayout
+
     (assertions, SQL.unionDatabaseMeta meta (buildTimeTriggersMeta timeTriggers))
 
 let buildSchemaLayoutExceptPreload
@@ -328,6 +336,125 @@ let buildUserDatabaseMeta
                 meta
     }
 
+// Objects which are broken but not allowed to be, shared by `checkBroken*` and migration dry runs.
+
+let brokenComputedFields (layout: Layout) : (ResolvedFieldRef * exn) seq =
+    seq {
+        for KeyValue(schemaName, schema) in layout.Schemas do
+            for KeyValue(entityName, entity) in schema.Entities do
+                for KeyValue(compName, maybeComputedField) in entity.ComputedFields do
+                    match maybeComputedField with
+                    | Error err when not err.AllowBroken ->
+                        let ref: ResolvedFieldRef =
+                            { Entity =
+                                { Schema = schemaName
+                                  Name = entityName }
+                              Name = compName }
+
+                        yield (ref, err.Error)
+                    | _ -> ()
+    }
+
+// Yields the schema which defines the attributes along with the field.
+let brokenAttributes (attrs: DefaultAttributes) : (SchemaName * ResolvedFieldRef * exn) seq =
+    seq {
+        for KeyValue(schemaName, schema) in attrs.Schemas do
+            for KeyValue(attrsSchemaName, attrsSchema) in schema.Schemas do
+                for KeyValue(attrsEntityName, attrsEntity) in attrsSchema.Entities do
+                    for KeyValue(attrsFieldName, maybeAttr) in attrsEntity.Fields do
+                        match maybeAttr with
+                        | Error err when not err.AllowBroken ->
+                            let ref: ResolvedFieldRef =
+                                { Entity =
+                                    { Schema = attrsSchemaName
+                                      Name = attrsEntityName }
+                                  Name = attrsFieldName }
+
+                            yield (schemaName, ref, err.Error)
+                        | _ -> ()
+    }
+
+let brokenActions (actions: PreparedActions) : (ActionRef * exn) seq =
+    seq {
+        for KeyValue(schemaName, schema) in actions.Schemas do
+            for KeyValue(actionName, maybeAction) in schema.Actions do
+                match maybeAction with
+                | Error err when not err.AllowBroken ->
+                    let ref: ActionRef =
+                        { Schema = schemaName
+                          Name = actionName }
+
+                    yield (ref, err.Error)
+                | _ -> ()
+    }
+
+let brokenTriggers (triggers: PreparedTriggers) : (TriggerRef * exn) seq =
+    seq {
+        for KeyValue(schemaName, schema) in triggers.Schemas do
+            for KeyValue(triggerSchemaName, triggersSchema) in schema.Schemas do
+                for KeyValue(triggerEntityName, triggersEntity) in triggersSchema.Entities do
+                    for KeyValue(triggerName, maybeTrigger) in triggersEntity.Triggers do
+                        match maybeTrigger with
+                        | Error err when not err.AllowBroken ->
+                            let ref: TriggerRef =
+                                { Schema = schemaName
+                                  Entity =
+                                    { Schema = triggerSchemaName
+                                      Name = triggerEntityName }
+                                  Name = triggerName }
+
+                            yield (ref, err.Error)
+                        | _ -> ()
+    }
+
+// Yields `None` instead of a name when the view generator itself is broken.
+// Generic, because both resolved and prefetched user views are checked.
+let brokenUserViews
+    (schemas: Map<SchemaName, PossiblyBroken<'schema>>)
+    (getUserViews: 'schema -> Map<UserViewName, PossiblyBroken<'view>>)
+    : (SchemaName * UserViewName option * exn) seq =
+    seq {
+        for KeyValue(schemaName, maybeSchema) in schemas do
+            match maybeSchema with
+            | Ok schema ->
+                for KeyValue(uvName, maybeUv) in getUserViews schema do
+                    match maybeUv with
+                    | Error err when not err.AllowBroken -> yield (schemaName, Some uvName, err.Error)
+                    | _ -> ()
+            | Error err when not err.AllowBroken -> yield (schemaName, None, err.Error)
+            | _ -> ()
+    }
+
+// Yields `None` instead of an entity when the whole role is broken.
+let brokenPermissions (perms: Permissions) : (ResolvedRoleRef * ResolvedEntityRef option * exn) seq =
+    seq {
+        for KeyValue(schemaName, schema) in perms.Schemas do
+            for KeyValue(roleName, maybeRole) in schema.Roles do
+                let roleRef: ResolvedRoleRef = { Schema = schemaName; Name = roleName }
+
+                match maybeRole with
+                | Ok role ->
+                    for KeyValue(allowedSchemaName, allowedSchema) in role.Permissions.Schemas do
+                        for KeyValue(allowedEntityName, maybeEntity) in allowedSchema.Entities do
+                            let entityRef: ResolvedEntityRef =
+                                { Schema = allowedSchemaName
+                                  Name = allowedEntityName }
+
+                            match maybeEntity with
+                            | Ok entity ->
+                                match entity.Insert with
+                                | Error e when not entity.AllowBroken -> yield (roleRef, Some entityRef, e)
+                                | _ -> ()
+
+                                match entity.Delete with
+                                | Error e when not entity.AllowBroken -> yield (roleRef, Some entityRef, e)
+                                | _ -> ()
+                            | Error err when not err.AllowBroken -> yield (roleRef, Some entityRef, err.Error)
+                            | _ -> ()
+                | Error err when not err.AllowBroken -> yield (roleRef, None, err.Error)
+                | _ -> ()
+    }
+
 let checkBrokenLayout
     (logger: ILogger)
     (allowAutoMark: bool)
@@ -339,39 +466,19 @@ let checkBrokenLayout
     task {
         let mutable critical = false
 
-        for KeyValue(schemaName, schema) in layout.Schemas do
-            for KeyValue(entityName, entity) in schema.Entities do
-                for KeyValue(compName, maybeComputedField) in entity.ComputedFields do
-                    match maybeComputedField with
-                    | Error err when not err.AllowBroken ->
-                        let isSystem = Map.containsKey schemaName preload.Schemas
+        for (ref, e) in brokenComputedFields layout do
+            let isSystem = Map.containsKey ref.Entity.Schema preload.Schemas
 
-                        if isSystem || not allowAutoMark then
-                            critical <- true
+            if isSystem || not allowAutoMark then
+                critical <- true
+                logger.LogWarning(e, "Computed field {ref} as broken", ref)
+            else
+                logger.LogWarning(e, "Marking computed field {ref} as broken", ref)
 
-                            logger.LogWarning(
-                                err.Error,
-                                "Computed field {ref} as broken",
-                                { Entity =
-                                    { Schema = schemaName
-                                      Name = entityName }
-                                  Name = compName }
-                            )
-                        else
-                            logger.LogWarning(
-                                err.Error,
-                                "Marking computed field {ref} as broken",
-                                { Entity =
-                                    { Schema = schemaName
-                                      Name = entityName }
-                                  Name = compName }
-                            )
-                    | _ -> ()
+        if critical then
+            failwith "Cannot mark some layout as broken"
 
-            if critical then
-                failwith "Cannot mark some layout as broken"
-
-            do! markBrokenLayout conn.System layout cancellationToken
+        do! markBrokenLayout conn.System layout cancellationToken
     }
 
 let checkBrokenAttributes
@@ -385,40 +492,26 @@ let checkBrokenAttributes
     task {
         let mutable critical = false
 
-        for KeyValue(schemaName, schema) in attrs.Schemas do
-            for KeyValue(attrsSchemaName, attrsSchema) in schema.Schemas do
-                for KeyValue(attrsEntityName, attrsEntity) in attrsSchema.Entities do
-                    for KeyValue(attrsFieldName, maybeAttr) in attrsEntity.Fields do
-                        match maybeAttr with
-                        | Error err when not err.AllowBroken ->
-                            let isSystem = Map.containsKey schemaName preload.Schemas
+        for (schemaName, ref, e) in brokenAttributes attrs do
+            let isSystem = Map.containsKey schemaName preload.Schemas
+            let defFieldName = string ref
 
-                            let defFieldName =
-                                string (
-                                    { Entity =
-                                        { Schema = attrsSchemaName
-                                          Name = attrsEntityName }
-                                      Name = attrsFieldName }
-                                    : ResolvedFieldRef
-                                )
+            if isSystem || not allowAutoMark then
+                critical <- true
 
-                            if isSystem || not allowAutoMark then
-                                critical <- true
-
-                                logger.LogError(
-                                    err.Error,
-                                    "Default attributes from {schema} are broken for field {field}",
-                                    schemaName,
-                                    defFieldName
-                                )
-                            else
-                                logger.LogWarning(
-                                    err.Error,
-                                    "Marking default attributes from {schema} for {field} as broken",
-                                    schemaName,
-                                    defFieldName
-                                )
-                        | _ -> ()
+                logger.LogError(
+                    e,
+                    "Default attributes from {schema} are broken for field {field}",
+                    schemaName,
+                    defFieldName
+                )
+            else
+                logger.LogWarning(
+                    e,
+                    "Marking default attributes from {schema} for {field} as broken",
+                    schemaName,
+                    defFieldName
+                )
 
         if critical then
             failwith "Cannot mark some default attributes as broken"
@@ -437,30 +530,15 @@ let checkBrokenActions
     task {
         let mutable critical = false
 
-        for KeyValue(schemaName, schema) in actions.Schemas do
-            for KeyValue(actionName, maybeAction) in schema.Actions do
-                match maybeAction with
-                | Error err when not err.AllowBroken ->
-                    let isSystem = Map.containsKey schemaName preload.Schemas
+        for (ref, e) in brokenActions actions do
+            let isSystem = Map.containsKey ref.Schema preload.Schemas
+            let actionNameStr = string ref
 
-                    let actionNameStr =
-                        string (
-                            { Schema = schemaName
-                              Name = actionName }
-                            : ActionRef
-                        )
-
-                    if isSystem || not allowAutoMark then
-                        critical <- true
-                        logger.LogError(err.Error, "Action {name} from {schema} is broken", actionNameStr, schemaName)
-                    else
-                        logger.LogWarning(
-                            err.Error,
-                            "Marking action {name} from {schema} as broken",
-                            actionNameStr,
-                            schemaName
-                        )
-                | _ -> ()
+            if isSystem || not allowAutoMark then
+                critical <- true
+                logger.LogError(e, "Action {name} from {schema} is broken", actionNameStr, ref.Schema)
+            else
+                logger.LogWarning(e, "Marking action {name} from {schema} as broken", actionNameStr, ref.Schema)
 
         if critical then
             failwith "Cannot mark some system actions as broken"
@@ -521,41 +599,15 @@ let checkBrokenTriggers
     task {
         let mutable critical = false
 
-        for KeyValue(schemaName, schema) in triggers.Schemas do
-            for KeyValue(triggerSchemaName, triggersSchema) in schema.Schemas do
-                for KeyValue(triggerEntityName, triggersEntity) in triggersSchema.Entities do
-                    for KeyValue(triggerName, maybeTrigger) in triggersEntity.Triggers do
-                        match maybeTrigger with
-                        | Error err when not err.AllowBroken ->
-                            let isSystem = Map.containsKey schemaName preload.Schemas
+        for (ref, e) in brokenTriggers triggers do
+            let isSystem = Map.containsKey ref.Schema preload.Schemas
+            let triggerNameStr = string ref
 
-                            let triggerNameStr =
-                                string (
-                                    { Schema = schemaName
-                                      Entity =
-                                        { Schema = triggerSchemaName
-                                          Name = triggerEntityName }
-                                      Name = triggerName }
-                                    : TriggerRef
-                                )
-
-                            if isSystem || not allowAutoMark then
-                                critical <- true
-
-                                logger.LogError(
-                                    err.Error,
-                                    "Trigger {name} from {schema} is broken",
-                                    triggerNameStr,
-                                    schemaName
-                                )
-                            else
-                                logger.LogWarning(
-                                    err.Error,
-                                    "Marking trigger {name} from {schema} as broken",
-                                    triggerNameStr,
-                                    schemaName
-                                )
-                        | _ -> ()
+            if isSystem || not allowAutoMark then
+                critical <- true
+                logger.LogError(e, "Trigger {name} from {schema} is broken", triggerNameStr, ref.Schema)
+            else
+                logger.LogWarning(e, "Marking trigger {name} from {schema} as broken", triggerNameStr, ref.Schema)
 
         if critical then
             failwith "Cannot mark some triggers as broken"
@@ -574,29 +626,26 @@ let checkBrokenUserViews
     task {
         let mutable critical = false
 
-        for KeyValue(schemaName, maybeSchema) in userViews.Schemas do
+        for (schemaName, maybeName, e) in brokenUserViews userViews.Schemas (fun schema -> schema.UserViews) do
             let isSystem = Map.containsKey schemaName preload.Schemas
+            let canMark = not isSystem && allowAutoMark
 
-            match maybeSchema with
-            | Ok schema ->
-                for KeyValue(uvName, maybeUv) in schema.UserViews do
-                    match maybeUv with
-                    | Error err when not err.AllowBroken ->
-                        let uvName = string ({ Schema = schemaName; Name = uvName }: ResolvedUserViewRef)
+            if not canMark then
+                critical <- true
 
-                        if isSystem || not allowAutoMark then
-                            critical <- true
-                            logger.LogError(err.Error, "View {uv} is broken", uvName)
-                        else
-                            logger.LogWarning(err.Error, "Marking {uv} as broken", uvName)
-                    | _ -> ()
-            | Error err when not err.AllowBroken ->
-                if isSystem || not allowAutoMark then
-                    critical <- true
-                    logger.LogError(err.Error, "View generator for schema {schema} is broken", schemaName)
+            match maybeName with
+            | Some name ->
+                let uvName = string ({ Schema = schemaName; Name = name }: ResolvedUserViewRef)
+
+                if canMark then
+                    logger.LogWarning(e, "Marking {uv} as broken", uvName)
                 else
-                    logger.LogWarning(err.Error, "Marking view generator for schema {schema} as broken", schemaName)
-            | _ -> ()
+                    logger.LogError(e, "View {uv} is broken", uvName)
+            | None ->
+                if canMark then
+                    logger.LogWarning(e, "Marking view generator for schema {schema} as broken", schemaName)
+                else
+                    logger.LogError(e, "View generator for schema {schema} is broken", schemaName)
 
         if critical then
             failwith "Cannot mark some user views as broken"
@@ -615,59 +664,27 @@ let checkBrokenPermissions
     task {
         let mutable critical = false
 
-        for KeyValue(schemaName, schema) in perms.Schemas do
-            let isSystem = Map.containsKey schemaName preload.Schemas
+        for (roleRef, maybeEntity, e) in brokenPermissions perms do
+            let isSystem = Map.containsKey roleRef.Schema preload.Schemas
+            let canMark = not isSystem && allowAutoMark
 
-            for KeyValue(roleName, maybeRole) in schema.Roles do
-                match maybeRole with
-                | Ok role ->
-                    for KeyValue(allowedSchemaName, allowedSchema) in role.Permissions.Schemas do
-                        for KeyValue(allowedEntityName, maybeEntity) in allowedSchema.Entities do
-                            let markRole (e: exn) =
-                                let roleName = string ({ Schema = schemaName; Name = roleName }: ResolvedRoleRef)
+            if not canMark then
+                critical <- true
 
-                                let allowedName =
-                                    string (
-                                        { Schema = allowedSchemaName
-                                          Name = allowedEntityName }
-                                        : ResolvedEntityRef
-                                    )
+            match maybeEntity with
+            | Some entityRef ->
+                let roleName = string roleRef
+                let allowedName = string entityRef
 
-                                if isSystem || not allowAutoMark then
-                                    critical <- true
-
-                                    logger.LogError(
-                                        e,
-                                        "Role {role} is broken for entity {entity}",
-                                        roleName,
-                                        allowedName
-                                    )
-                                else
-                                    logger.LogWarning(
-                                        e,
-                                        "Marking {role} as broken for entity {entity}",
-                                        roleName,
-                                        allowedName
-                                    )
-
-                            match maybeEntity with
-                            | Ok entity ->
-                                match entity.Insert with
-                                | Error e when not entity.AllowBroken -> markRole e
-                                | _ -> ()
-
-                                match entity.Delete with
-                                | Error e when not entity.AllowBroken -> markRole e
-                                | _ -> ()
-                            | Error err when not err.AllowBroken -> markRole err.Error
-                            | _ -> ()
-                | Error err when not err.AllowBroken ->
-                    if isSystem || not allowAutoMark then
-                        critical <- true
-                        logger.LogError(err.Error, "Role {role} is broken", roleName)
-                    else
-                        logger.LogWarning(err.Error, "Marking {role} as broken", roleName)
-                | _ -> ()
+                if canMark then
+                    logger.LogWarning(e, "Marking {role} as broken for entity {entity}", roleName, allowedName)
+                else
+                    logger.LogError(e, "Role {role} is broken for entity {entity}", roleName, allowedName)
+            | None ->
+                if canMark then
+                    logger.LogWarning(e, "Marking {role} as broken", roleRef.Name)
+                else
+                    logger.LogError(e, "Role {role} is broken", roleRef.Name)
 
         if critical then
             failwith "Cannot mark some roles as broken"
@@ -675,10 +692,44 @@ let checkBrokenPermissions
         do! markBrokenPermissions conn.System perms cancellationToken
     }
 
+// `role_denied_user_views` used to reference `user_views`. Fill the new columns before the layout migration drops the old one.
+let private migrateDeniedUserViews (conn: DatabaseTransaction) (cancellationToken: CancellationToken) : Task =
+    task {
+        let query = conn.Connection.Query
+
+        let! oldColumn =
+            query.ExecuteValueQuery
+                "SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'role_denied_user_views' AND column_name = 'user_view_id'"
+                Map.empty
+                cancellationToken
+
+        if Option.isSome oldColumn then
+            let! _ =
+                query.ExecuteNonQuery
+                    "ALTER TABLE public.role_denied_user_views ADD COLUMN user_view_schema_id int, ADD COLUMN user_view_name text"
+                    Map.empty
+                    cancellationToken
+
+            let! _ =
+                query.ExecuteNonQuery
+                    "UPDATE public.role_denied_user_views AS denied SET user_view_schema_id = uv.schema_id, user_view_name = uv.name FROM public.user_views AS uv WHERE uv.id = denied.user_view_id"
+                    Map.empty
+                    cancellationToken
+
+            let! _ =
+                query.ExecuteNonQuery
+                    "ALTER TABLE public.role_denied_user_views ALTER COLUMN user_view_schema_id SET NOT NULL, ALTER COLUMN user_view_name SET NOT NULL, DROP COLUMN user_view_id"
+                    Map.empty
+                    cancellationToken
+
+            ()
+    }
+
 // Returns only user meta
 let initialMigratePreload
     (logger: ILogger)
     (allowAutoMark: bool)
+    (mainFieldSearchIndexes: bool)
     (preload: Preload)
     (conn: DatabaseTransaction)
     (cancellationToken: CancellationToken)
@@ -688,11 +739,16 @@ let initialMigratePreload
         let isSystemSchema name = Map.containsKey name preload.Schemas
         let sourcePreloadLayout = preloadLayout preload
         let preloadLayout = resolveLayout false sourcePreloadLayout
-        let (_, newSystemMeta) = buildFullLayoutMeta preloadLayout preloadLayout
+
+        let (_, newSystemMeta) =
+            buildFullLayoutMeta mainFieldSearchIndexes preloadLayout preloadLayout
+
+        do! migrateDeniedUserViews conn cancellationToken
         let! currentMeta = buildDatabaseMeta conn cancellationToken |> Task.map correlateDatabaseMeta
         let currentSystemMeta = filterPreloadedMeta preload currentMeta
 
-        let! protectedFunctions = getProtectedUserFunctions conn cancellationToken
+        let! userDefinedDDL = loadUserDefinedDDL conn cancellationToken
+        let protectedFunctions = getProtectedUserFunctions userDefinedDDL
 
         let planMigration current wanted =
             planDatabaseMigration current wanted |> protectUserFunctions protectedFunctions
@@ -734,7 +790,15 @@ let initialMigratePreload
                     return! updatePermissions conn.System permissions cancellationToken
                 with e ->
                     // Maybe we'll get a better error
-                    let perms = resolvePermissions preloadLayout emptyHasUserView false permissions
+                    let perms =
+                        resolvePermissions
+                            logger
+                            (Map.keysSet preload.Schemas)
+                            preloadLayout
+                            emptyHasUserView
+                            false
+                            permissions
+
                     return reraise' e
             }
 
@@ -821,7 +885,8 @@ let initialMigratePreload
         let timeTriggers =
             prepareTimeTriggers layout triggers (mergeTriggers layout triggers)
 
-        let (_, newUserMeta) = buildUserLayoutMeta layout userLayout timeTriggers
+        let (_, newUserMeta) =
+            buildUserLayoutMeta mainFieldSearchIndexes layout userLayout timeTriggers
 
         let currentUserMeta =
             { filterUserMeta preload currentMeta with
@@ -848,7 +913,7 @@ let initialMigratePreload
 
         assert (Task.awaitSync <| sanityCheck ())
 
-        let! restored = restoreMissingUserFunctions conn cancellationToken
+        let! restored = restoreMissingUserFunctions logger conn cancellationToken
 
         if restored > 0 then
             logger.LogInformation("Restored {Count} missing registered SQL functions", restored)

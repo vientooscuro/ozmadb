@@ -205,258 +205,17 @@ let private getSingleRowQuery (viewExpr: CompiledViewExpr) : (ColumnType[] * SQL
 
         Some(colTypes, select)
 
-let private stripTopLevelLimitOffset (select: SQL.SelectExpr) : SQL.SelectExpr =
-    let tree =
-        match select.Tree with
-        | SQL.SSelect query ->
-            let orderLimit =
-                { query.OrderLimit with
-                    Limit = None
-                    Offset = None }
-
-            SQL.SSelect { query with OrderLimit = orderLimit }
-        | SQL.SSetOp setOp ->
-            let orderLimit =
-                { setOp.OrderLimit with
-                    Limit = None
-                    Offset = None }
-
-            SQL.SSetOp { setOp with OrderLimit = orderLimit }
-        | (SQL.SValues _ as values) -> values
-
-    { select with Tree = tree }
-
-// Collect all table names referenced in a ValueExpr (via VEColumn).
-let private collectReferencedTables (expr: SQL.ValueExpr) : Set<SQL.TableName> =
-    let mutable tables = Set.empty
-
-    let rec traverse =
-        function
-        | SQL.VEColumn col ->
-            match col.Table with
-            | Some t -> tables <- Set.add t.Name tables
-            | None -> ()
-        | SQL.VENot e -> traverse e
-        | SQL.VEOr(a, b)
-        | SQL.VEAnd(a, b)
-        | SQL.VEBinaryOp(a, _, b)
-        | SQL.VEDistinct(a, b)
-        | SQL.VENotDistinct(a, b)
-        | SQL.VEAny(a, _, b)
-        | SQL.VEAll(a, _, b)
-        | SQL.VEArrayIndex(a, b)
-        | SQL.VESimilarTo(a, b)
-        | SQL.VENotSimilarTo(a, b) ->
-            traverse a
-            traverse b
-        | SQL.VEIn(e, vals) ->
-            traverse e
-            Array.iter traverse vals
-        | SQL.VENotIn(e, vals) ->
-            traverse e
-            Array.iter traverse vals
-        | SQL.VEBetween(a, b, c)
-        | SQL.VENotBetween(a, b, c) ->
-            traverse a
-            traverse b
-            traverse c
-        | SQL.VEIsNull e
-        | SQL.VEIsNotNull e
-        | SQL.VECast(e, _) -> traverse e
-        | SQL.VEInQuery(e, _)
-        | SQL.VENotInQuery(e, _) ->
-            // Subqueries have their own scope — only traverse the outer expr.
-            traverse e
-        | SQL.VESpecialFunc(_, args)
-        | SQL.VEFunc(_, args)
-        | SQL.VEArray args -> Array.iter traverse args
-        | SQL.VEAggFunc(_, aggExpr, filter) ->
-            match aggExpr with
-            | SQL.AEAll(exprs, _) -> Array.iter traverse exprs
-            | SQL.AEDistinct(e, _) -> traverse e
-            | SQL.AEStar -> ()
-
-            Option.iter traverse filter
-        | SQL.VEWindowFunc(_, args, _) -> Array.iter traverse args
-        | SQL.VECase(cases, def) ->
-            Array.iter
-                (fun (cond, res) ->
-                    traverse cond
-                    traverse res)
-                cases
-
-            Option.iter traverse def
-        | SQL.VEExists _ // subquery — own scope
-        | SQL.VESubquery _ // subquery — own scope
-        | SQL.VEValue _
-        | SQL.VEPlaceholder _ -> ()
-
-    traverse expr
-    tables
-
-// Get the effective alias name of a FromExpr's rightmost table (the B side of a JOIN).
-let private fromExprAliasName (from: SQL.FromExpr) : SQL.TableName option =
-    match from with
-    | SQL.FTable ft ->
-        match ft.Alias with
-        | Some a -> Some a.Name
-        | None -> Some ft.Table.Name
-    | SQL.FTableExpr fte ->
-        match fte.Alias with
-        | Some a -> Some a.Name
-        | None -> None
-    | SQL.FJoin _ ->
-        // Joins don't have a single top-level alias.
-        None
-
-// Collect all tables referenced in JOIN ON conditions throughout a FROM tree.
-// This is needed so we don't strip a LEFT JOIN whose alias is used in another JOIN's condition.
-let rec private collectJoinConditionTables (from: SQL.FromExpr) : Set<SQL.TableName> =
-    match from with
-    | SQL.FJoin join ->
-        let fromCondition =
-            join.Condition
-            |> Option.map collectReferencedTables
-            |> Option.defaultValue Set.empty
-
-        let fromA = collectJoinConditionTables join.A
-        let fromB = collectJoinConditionTables join.B
-        Set.union fromCondition (Set.union fromA fromB)
-    | _ -> Set.empty
-
-// Recursively strip LEFT JOINs whose right side is not referenced in the given set of used tables.
-// Returns None if the entire FROM clause was stripped (shouldn't happen in practice).
-let rec private stripUnusedLeftJoins (usedTables: Set<SQL.TableName>) (from: SQL.FromExpr) : SQL.FromExpr option =
-    match from with
-    | SQL.FJoin join when join.Type = SQL.Left ->
-        // Check if the right side's alias is used.
-        let rightAlias = fromExprAliasName join.B
-
-        let rightUsed =
-            match rightAlias with
-            | Some alias -> Set.contains alias usedTables
-            | None -> true // Can't determine — keep it.
-
-        if rightUsed then
-            // Right side is used; recurse into left side too.
-            match stripUnusedLeftJoins usedTables join.A with
-            | Some newA -> Some(SQL.FJoin { join with A = newA })
-            | None -> Some from // Left got stripped away entirely — keep original
-        else
-            // Right side not used — drop this JOIN entirely, keep only the left side.
-            stripUnusedLeftJoins usedTables join.A
-    | SQL.FJoin join ->
-        // Non-LEFT join — must keep, but recurse into left side.
-        match stripUnusedLeftJoins usedTables join.A with
-        | Some newA -> Some(SQL.FJoin { join with A = newA })
-        | None -> Some from
-    | _ -> Some from
-
-// Build a minimal count query from a SingleSelectExpr.
-// - Drops ORDER BY (never affects row count).
-// - Drops all SELECT columns (replaced by count(*)).
-// - Strips LEFT JOINs not referenced in WHERE or GROUP BY.
-// - If query has GROUP BY or DISTINCT, wraps in outer SELECT count(*).
-let private buildCountSingleSelect (query: SQL.SingleSelectExpr) : SQL.SelectExpr =
-    let countAll =
-        SQL.SCExpr(None, SQL.VEAggFunc(SQL.SQLName "count", SQL.AEStar, None))
-
-    let noOrderLimit =
-        { query.OrderLimit with
-            OrderBy = [||]
-            Limit = None
-            Offset = None }
-
-    // Collect tables used in WHERE and GROUP BY.
-    // We do NOT include SELECT columns because those get replaced by count(*).
-    // We also include tables referenced in JOIN ON conditions so we don't accidentally
-    // strip a LEFT JOIN whose alias is used by another JOIN's condition.
-    let usedTables =
-        let fromWhere =
-            query.Where
-            |> Option.map collectReferencedTables
-            |> Option.defaultValue Set.empty
-
-        let fromGroupBy =
-            query.GroupBy
-            |> Array.map collectReferencedTables
-            |> Array.fold Set.union Set.empty
-
-        let fromJoinConditions =
-            query.From
-            |> Option.map collectJoinConditionTables
-            |> Option.defaultValue Set.empty
-
-        Set.union fromWhere (Set.union fromGroupBy fromJoinConditions)
-
-    let strippedFrom = query.From |> Option.bind (stripUnusedLeftJoins usedTables)
-
-    if not (Array.isEmpty query.GroupBy) || query.Distinct then
-        // GROUP BY or DISTINCT: the number of output rows = number of groups/distinct combos.
-        // We can't simply replace columns — wrap in outer count.
-        let inner =
-            { query with
-                Columns = [| SQL.SCExpr(None, SQL.VEValue SQL.VNull) |] // SELECT NULL — minimal
-                OrderLimit = noOrderLimit
-                From = strippedFrom }
-
-        let innerAlias: SQL.TableAlias =
-            { Name = SQL.SQLName "__count_inner"
-              Columns = None }
-
-        let outer =
-            { SQL.emptySingleSelectExpr with
-                Columns = [| countAll |]
-                From = Some(SQL.FTableExpr(SQL.subSelectExpr innerAlias (SQL.selectExpr (SQL.SSelect inner)))) }
-
-        SQL.selectExpr (SQL.SSelect outer)
-    else
-        // Simple case: replace columns with count(*), strip ORDER BY and unused LEFT JOINs.
-        let simplified =
-            { query with
-                Columns = [| countAll |]
-                OrderLimit = noOrderLimit
-                From = strippedFrom }
-
-        SQL.selectExpr (SQL.SSelect simplified)
-
-// Build a count query from a full SelectExpr, stripping everything unnecessary.
-let private buildCountQuery (select: SQL.SelectExpr) : SQL.SelectExpr =
-    // Strip top-level CTEs from count — they may be needed if referenced in WHERE,
-    // but since we strip LEFT JOINs (which are the main CTE consumers), keep CTEs for safety.
-    match select.Tree with
-    | SQL.SSelect query ->
-        { (buildCountSingleSelect query) with
-            CTEs = select.CTEs }
-    | SQL.SSetOp _
-    | SQL.SValues _ ->
-        // For set operations and VALUES, fall back to wrapping.
-        let noLimit = stripTopLevelLimitOffset select
-
-        let outerAlias: SQL.TableAlias =
-            { Name = SQL.SQLName "__request_lines_number"
-              Columns = None }
-
-        SQL.selectExpr (
-            SQL.SSelect
-                { SQL.emptySingleSelectExpr with
-                    Columns = [| SQL.SCExpr(None, SQL.VEAggFunc(SQL.SQLName "count", SQL.AEStar, None)) |]
-                    From = Some(SQL.FTableExpr(SQL.subSelectExpr outerAlias noLimit)) }
-        )
-
 let private getTotalRowsCountQuery (rowsQuery: SQL.SelectExpr) : string =
-    let countQuery = buildCountQuery rowsQuery
-    countQuery.ToSQLString()
+    let alias: SQL.TableAlias =
+        { Name = SQL.SQLName "__request_lines_base"
+          Columns = None }
 
-let private requestLinesRowAttributeName = OzmaQLName "__request_lines_number"
-let private requestLinesRowColumnName = SQL.SQLName "__request_lines_number"
+    let countQuery =
+        { SQL.emptySingleSelectExpr with
+            Columns = [| SQL.SCExpr(None, SQL.VEAggFunc(SQL.SQLName "count", SQL.AEStar, None)) |]
+            From = Some <| SQL.FTableExpr(SQL.subSelectExpr alias rowsQuery) }
 
-let private getRequestLinesRowsQuery (baseExpr: SQL.SelectExpr) (rowsExpr: SQL.SelectExpr) : string =
-    sprintf
-        "WITH __request_lines_base AS (%s), __request_lines_chunk AS (%s) SELECT __request_lines_meta.total AS %s, __request_lines_chunk.* FROM __request_lines_chunk CROSS JOIN (SELECT count(*)::integer AS total FROM __request_lines_base) __request_lines_meta"
-        (baseExpr.ToSQLString())
-        (rowsExpr.ToSQLString())
-        (string requestLinesRowColumnName)
+    (SQL.selectExpr (SQL.SSelect countQuery)).ToSQLString()
 
 let private parseAttributesResult
     (columns: ColumnType[])
@@ -735,7 +494,6 @@ let runViewExprWithCount
     task {
         try
             let parameters = prepareArguments viewExpr.Query.Arguments arguments
-            let mutable total = knownTotal
             let prefix = convertComments comments
 
             do! setPragmas connection viewExpr.Pragmas cancellationToken
@@ -787,109 +545,43 @@ let runViewExprWithCount
 
                 processFunc mergedInfo result
 
-            // When the count is deferred, run the plain rows query and evaluate attributes with a
-            // `NULL` count — the client asks for the real number with a separate request.
-            let deferredPlaceholderId =
-                if viewExpr.DeferRequestLinesNumber then
-                    viewExpr.RequestLinesNumberPlaceholderId
-                else
-                    None
+            // Count and rows go as separate queries: a CTE shared by both would be materialized and sorted
+            // as a whole, so that indexes couldn't be used to get only the needed rows.
+            let countRows () =
+                task {
+                    let baseExpr =
+                        Option.defaultValue viewExpr.Query.Expression viewExpr.RequestLinesNumberBaseExpression
 
-            let! ret =
-                match viewExpr.RequestLinesNumberPlaceholderId with
-                | _ when viewExpr.DeferRequestLinesNumber ->
-                    task {
-                        let attrsParameters =
-                            match deferredPlaceholderId with
-                            | None -> parameters
-                            | Some placeholderId -> Map.add placeholderId SQL.VNull parameters
+                    let countQuery = getTotalRowsCountQuery baseExpr
 
-                        let! attrsResult = getAttrsResult attrsParameters
+                    match! connection.ExecuteRowValuesQuery (prefix + countQuery) parameters cancellationToken with
+                    | Some [| (_, _, value) |] -> return SQL.parseSmallIntValue value
+                    | _ -> return failwith "Unexpected request_lines_number count result"
+                }
 
-                        return!
-                            connection.ExecuteQuery
-                                (prefix + viewExpr.Query.Expression.ToSQLString())
-                                parameters
-                                cancellationToken
-                            <| fun resultColumns rawRows ->
-                                parseResult
-                                    viewExpr.MainRootEntity
-                                    viewExpr.Domains
-                                    viewExpr.Columns
-                                    resultColumns
-                                    rawRows
-                                <| fun info rows -> mergeResults attrsResult info rows
-                    }
-                | None ->
-                    task {
-                        let! attrsResult = getAttrsResult parameters
-
-                        return!
-                            connection.ExecuteQuery
-                                (prefix + viewExpr.Query.Expression.ToSQLString())
-                                parameters
-                                cancellationToken
-                            <| fun resultColumns rawRows ->
-                                parseResult
-                                    viewExpr.MainRootEntity
-                                    viewExpr.Domains
-                                    viewExpr.Columns
-                                    resultColumns
-                                    rawRows
-                                <| fun info rows -> mergeResults attrsResult info rows
-                    }
-                | Some placeholderId ->
-                    task {
-                        let baseExpr =
-                            Option.defaultValue viewExpr.Query.Expression viewExpr.RequestLinesNumberBaseExpression
-
-                        // Count and rows go as two separate queries rather than one sharing a CTE.
-                        // Sharing forces PostgreSQL to materialize and sort the whole unlimited set
-                        // for both branches, which discards any index that could satisfy
-                        // `ORDER BY ... LIMIT` on the rows query on its own.
-                        let countRows () =
-                            task {
-                                let countQuery = getTotalRowsCountQuery baseExpr
-
-                                match!
-                                    connection.ExecuteRowValuesQuery (prefix + countQuery) parameters cancellationToken
-                                with
-                                | None -> return failwith "Unexpected empty request_lines_number count result"
-                                | Some values ->
-                                    match values |> Array.tryHead with
-                                    | None -> return failwith "Unexpected empty request_lines_number count row columns"
-                                    | Some(_, _, value) -> return SQL.parseSmallIntValue value
-                            }
-
+            let! (attrsParameters, total) =
+                task {
+                    match viewExpr.RequestLinesNumberPlaceholderId with
+                    | None -> return (parameters, knownTotal)
+                    // The client asks for the real number with a separate request.
+                    | Some placeholderId when viewExpr.DeferRequestLinesNumber ->
+                        return (Map.add placeholderId SQL.VNull parameters, knownTotal)
+                    | Some placeholderId ->
                         let! totalRows =
                             match knownTotal with
                             | Some n -> Task.FromResult n
                             | None -> countRows ()
 
-                        total <- Some totalRows
+                        return (Map.add placeholderId (SQL.VInt totalRows) parameters, Some totalRows)
+                }
 
-                        let! (info, rowsArr) =
-                            connection.ExecuteQuery
-                                (prefix + viewExpr.Query.Expression.ToSQLString())
-                                parameters
-                                cancellationToken
-                            <| fun resultColumns rawRows ->
-                                parseResult
-                                    viewExpr.MainRootEntity
-                                    viewExpr.Domains
-                                    viewExpr.Columns
-                                    resultColumns
-                                    rawRows
-                                <| fun info rows ->
-                                    task {
-                                        let! rowsArr = rows.ToArrayAsync(cancellationToken)
-                                        return (info, rowsArr)
-                                    }
+            let! attrsResult = getAttrsResult attrsParameters
 
-                        let attrsParameters = Map.add placeholderId (SQL.VInt totalRows) parameters
-                        let! attrsResult = getAttrsResult attrsParameters
-                        return! mergeResults attrsResult info (rowsArr.ToAsyncEnumerable())
-                    }
+            let! ret =
+                connection.ExecuteQuery (prefix + viewExpr.Query.Expression.ToSQLString()) parameters cancellationToken
+                <| fun resultColumns rawRows ->
+                    parseResult viewExpr.MainRootEntity viewExpr.Domains viewExpr.Columns resultColumns rawRows
+                    <| fun info rows -> mergeResults attrsResult info rows
 
             do! unsetPragmas connection viewExpr.Pragmas cancellationToken
             return (ret, total)

@@ -10,8 +10,8 @@ import pytest
 from conftest import insert, query_rows, run_transaction
 
 
-def dry_run(api, operations: list[dict], mode: str | None = None) -> dict:
-    body: dict = {"operations": operations}
+def dry_run(api, operations: list[dict], mode: str | None = None, **extra) -> dict:
+    body: dict = {"operations": operations, **extra}
     if mode is not None:
         body["mode"] = mode
     resp = api.post("/introspection/dry_run", json=body)
@@ -150,6 +150,83 @@ def test_dry_run_full_mode_runs_view_dry_run(api, test_schema):
     full = dry_run(api, [op], "full")
     assert full["ok"] is False, full
     assert any("sql_broken_view" in e["message"] for e in full["errors"]), full["errors"]
+
+
+def test_dry_run_full_force_allow_broken_matches_commit(api, test_schema):
+    schema = schema_id(api, "mcp_test")
+
+    def view(name: str, query: str) -> dict:
+        return insert_op("public", "user_views", {"schema_id": schema, "name": name, "query": query})
+
+    # The healthy view is checked after a broken one, so it also shows that a failed query does not affect the rest.
+    ops = [
+        view("force_a_broken", "select 'abc'::int as x"),
+        view("force_b_ok", "select 1 as x"),
+        view("force_c_broken", "select 'def'::int as x"),
+    ]
+
+    body = dry_run(api, ops, "full", forceAllowBroken=True)
+    assert body["ok"] is True, body
+    assert body["errors"] == []
+    broken = " ".join(body["brokenObjects"])
+    assert "force_a_broken" in broken and "force_c_broken" in broken, body["brokenObjects"]
+    assert "force_b_ok" not in broken
+
+    resp = api.post("/transaction/", json={"operations": ops, "forceAllowBroken": True})
+    assert resp.status_code == 200, resp.text
+    try:
+        rows = query_rows(api, "select name from public.user_views where name like 'force%' order by name")
+        assert rows == [["force_a_broken"], ["force_b_ok"], ["force_c_broken"]]
+    finally:
+        run_transaction(api, [delete_op("public", "user_views", r["id"]) for r in resp.json()["results"]])
+
+
+def user_function_op(api, name: str, ddl: str) -> dict:
+    return insert_op("public", "user_functions", {"schema_id": schema_id(api, "mcp_test"), "name": name, "ddl": ddl})
+
+
+def test_dry_run_statement_timeout_kind(api, test_schema):
+    """Takes 30 seconds: that is the statement timeout of a full dry run."""
+    op = user_function_op(api, "slow_ddl", "do $$ begin perform pg_sleep(40); end $$")
+    body = dry_run(api, [op], "full")
+    assert body["ok"] is False, body
+    assert [e["kind"] for e in body["errors"]] == ["timeout"]
+
+
+def test_dry_run_database_error_is_reported(api, test_schema):
+    # Breaks a later read of the system tables, which is not wrapped into a migration error.
+    ddl = (
+        "do $$ begin if to_regclass('public.modules') is not null then "
+        "alter table public.modules rename to modules_hidden; end if; end $$"
+    )
+    body = dry_run(api, [user_function_op(api, "hide_modules", ddl)], "full")
+    assert body["ok"] is False, body
+    assert [e["kind"] for e in body["errors"]] == ["migration"]
+    assert "modules" in body["errors"][0]["message"]
+
+
+@pytest.mark.skipif("OZMADB_TEST_MAX_USERS" not in os.environ, reason="OZMADB_TEST_MAX_USERS is not set")
+def test_dry_run_checks_users_quota(api, test_schema):
+    max_users = int(os.environ["OZMADB_TEST_MAX_USERS"])
+    enabled = len(query_rows(api, "select id from public.users where is_enabled"))
+
+    def users(count: int) -> list[dict]:
+        return [insert_op("public", "users", {"name": f"dry_run_quota_{i}@example.com"}) for i in range(count)]
+
+    fits = users(max_users - enabled)
+    exceeds = users(max_users - enabled + 1)
+    resp = api.post("/transaction/", json={"operations": exceeds})
+    assert resp.status_code != 200
+    assert "Max number of users reached" in resp.text
+
+    for mode in ("plan", "full"):
+        assert dry_run(api, fits, mode)["ok"] is True
+        for ops in (exceeds, [*exceeds, add_column_op(api, "quota_col")]):
+            body = dry_run(api, ops, mode)
+            assert body["ok"] is False, body
+            assert [e["kind"] for e in body["errors"]] == ["quota_exceeded"]
+            assert "Max number of users reached" in body["errors"][0]["message"]
+        assert any("quota_col" in s for s in body["ddl"]), body["ddl"]
 
 
 def test_dry_run_without_migration_is_ok(api, test_schema):

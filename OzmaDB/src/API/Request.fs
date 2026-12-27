@@ -336,6 +336,12 @@ type RequestContext private (ctx: IContext, initialUserInfo: RequestUserInfo, op
                     return Ok ret
         }
 
+    member this.RunAsRoot(func: unit -> Task<'a>) : Task<'a> =
+        setCurrentUser
+            { currentUser.Effective with
+                Type = RTRoot }
+            func
+
     member this.IsPrivileged =
         match source with
         | ESAPI -> false
@@ -359,4 +365,5 @@ type RequestContext private (ctx: IContext, initialUserInfo: RequestUserInfo, op
         member this.RunWithSource newSource func = this.RunWithSource newSource func
         member this.PretendRole req func = this.PretendRole req func
         member this.PretendUser req func = this.PretendUser req func
+        member this.RunAsRoot func = this.RunAsRoot func
         member this.IsPrivileged = this.IsPrivileged

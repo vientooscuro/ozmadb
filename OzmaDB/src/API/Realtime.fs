@@ -2,6 +2,7 @@ module OzmaDB.API.Realtime
 
 open System
 open System.Collections.Generic
+open Npgsql
 open OzmaDB.OzmaQL.AST
 open OzmaDB.Operations.Changes
 
@@ -239,15 +240,51 @@ type Feed() =
         if not (Set.isEmpty notify) then
             changed.Trigger(Some notify)
 
-    member _.Migrate(version) =
-        lock roots (fun () ->
-            schema <- Some version
-            roots.Clear()
-            accounts.Clear()
-            topics.Clear()
-            revisions <- Map.empty
-            history.Clear()
-            order.Clear()
-            historyRows <- 0)
+    // A recreated database can reuse the version number, `force` resets the topics anyway.
+    member _.Migrate(version, ?force: bool) =
+        let migrated =
+            lock roots (fun () ->
+                if schema = Some version && force <> Some true then
+                    false
+                else
+                    schema <- Some version
+                    roots.Clear()
+                    accounts.Clear()
+                    topics.Clear()
+                    revisions <- Map.empty
+                    history.Clear()
+                    order.Clear()
+                    historyRows <- 0
+                    true)
 
-        changed.Trigger(None)
+        if migrated then
+            changed.Trigger(None)
+
+// Several stores and all open sockets of a database must share its feed, whatever credentials they use.
+// References are weak: a feed is only dropped when nobody is left to publish to it or listen.
+type FeedRegistry() =
+    let feeds = Dictionary<struct (string * int * string), WeakReference<Feed>>()
+
+    member _.Count = lock feeds (fun () -> feeds.Count)
+
+    member _.Get(connectionString: string) =
+        let builder = NpgsqlConnectionStringBuilder connectionString
+
+        let key = struct (builder.Host.ToLowerInvariant(), builder.Port, builder.Database)
+
+        lock feeds (fun () ->
+            let live =
+                match feeds.TryGetValue key with
+                | true, reference -> reference.TryGetTarget()
+                | _ -> false, Unchecked.defaultof<_>
+
+            match live with
+            | true, feed -> feed
+            | _ ->
+                for KeyValue(key, reference) in feeds do
+                    if not (fst (reference.TryGetTarget())) then
+                        feeds.Remove key |> ignore
+
+                let feed = Feed()
+                feeds.[key] <- WeakReference<Feed> feed
+                feed)

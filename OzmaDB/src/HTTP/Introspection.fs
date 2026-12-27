@@ -12,6 +12,7 @@ open Microsoft.Extensions.Configuration
 open Microsoft.Extensions.DependencyInjection
 open Newtonsoft.Json.Linq
 
+open OzmaDB.OzmaUtils
 open OzmaDB.OzmaUtils.Serialization.Utils
 open OzmaDB.Exception
 open OzmaDB.OzmaQL.AST
@@ -194,57 +195,51 @@ let private validateSqlRequest (req: SqlHTTPRequest) : Result<SqlQueryRequest, s
 
 let private maxCodeCheckSourceSize = 1024 * 1024
 
-let private requireRoot (api: IOzmaDBAPI) (f: unit -> Task<HttpJobResponse>) : Task<HttpJobResponse> =
-    match api.Request.User.Effective.Type with
-    | RTRoot -> f ()
-    | RTRole _ -> Task.FromResult(jobError IEAccessDenied)
+// The only way to run jobs in this module: all of `/introspection` is root-only.
+type private RootJobs(utils: HttpJobUtils) =
+    let requireRoot (f: IOzmaDBAPI -> Task<HttpJobResponse>) (api: IOzmaDBAPI) : Task<HttpJobResponse> =
+        match api.Request.User.Effective.Type with
+        | RTRoot -> f api
+        | RTRole _ -> Task.FromResult(jobError IEAccessDenied)
+
+    member this.Read(f: IOzmaDBAPI -> Task<HttpJobResponse>) : HttpHandler = utils.PerformReadJob(requireRoot f)
+
+    member this.Write(f: IOzmaDBAPI -> Task<HttpJobResponse>) : HttpHandler = utils.PerformWriteJob(requireRoot f)
+
+    member this.ReadJson(f: IIntrospectionAPI -> Task<'a>) : HttpHandler =
+        this.Read(fun api ->
+            task {
+                let! ret = f api.Introspection
+                return jobJson ret
+            })
 
 let introspectionApi (serviceProvider: IServiceProvider) : Endpoint list =
-    let utils = serviceProvider.GetRequiredService<HttpJobUtils>()
+    let rootJobs = RootJobs(serviceProvider.GetRequiredService<HttpJobUtils>())
 
     let settings =
         readIntrospectionSettings (serviceProvider.GetRequiredService<IConfiguration>())
 
     let getCapabilities =
-        utils.PerformReadJob
-        <| fun api -> requireRoot api (fun () -> Task.FromResult(jobJson (capabilities settings)))
+        rootJobs.ReadJson(fun _ -> Task.FromResult(capabilities settings))
 
     let validateQuery =
         safeBindJson
-        <| fun (req: ValidateQueryRequest) ->
-            utils.PerformReadJob
-            <| fun api ->
-                requireRoot api
-                <| fun () ->
-                    task {
-                        let! ret = api.Introspection.ValidateQuery req
-                        return jobJson ret
-                    }
+        <| fun (req: ValidateQueryRequest) -> rootJobs.ReadJson(fun introspection -> introspection.ValidateQuery req)
 
-    let getSchemas =
-        utils.PerformReadJob
-        <| fun api ->
-            requireRoot api
-            <| fun () ->
-                task {
-                    let! ret = api.Introspection.GetSchemas()
-                    return jobJson ret
-                }
+    let getSchemas = rootJobs.ReadJson(fun introspection -> introspection.GetSchemas())
 
     let getEntity (schema: string, name: string) : HttpHandler =
-        utils.PerformReadJob
+        rootJobs.Read
         <| fun api ->
-            requireRoot api
-            <| fun () ->
-                task {
-                    let ref =
-                        { Schema = OzmaQLName schema
-                          Name = OzmaQLName name }
+            task {
+                let ref =
+                    { Schema = OzmaQLName schema
+                      Name = OzmaQLName name }
 
-                    match! api.Introspection.GetEntity ref with
-                    | Some ret -> return jobJson ret
-                    | None -> return jobError (IEEntityNotFound(string ref))
-                }
+                match! api.Introspection.GetEntity ref with
+                | Some ret -> return jobJson ret
+                | None -> return jobError (IEEntityNotFound(string ref))
+            }
 
     let getDependencies (next: HttpFunc) (ctx: HttpContext) =
         match ctx.TryGetQueryStringValue "schema", ctx.TryGetQueryStringValue "entity" with
@@ -256,30 +251,33 @@ let introspectionApi (serviceProvider: IServiceProvider) : Endpoint list =
             let field = ctx.TryGetQueryStringValue "field" |> Option.map OzmaQLName
 
             let handler =
-                utils.PerformReadJob
+                rootJobs.Read
                 <| fun api ->
-                    requireRoot api
-                    <| fun () ->
-                        task {
-                            match! api.Introspection.GetDependencies ref field with
-                            | Ok ret -> return jobJson ret
-                            | Error DEEntityNotFound -> return jobError (IEEntityNotFound(string ref))
-                            | Error DEFieldNotFound ->
-                                let fieldName = field |> Option.map string |> Option.defaultValue ""
-                                return jobError (IEFieldNotFound(sprintf "%O.%s" ref fieldName))
-                        }
+                    task {
+                        match! api.Introspection.GetDependencies ref field with
+                        | Ok ret -> return jobJson ret
+                        | Error DEEntityNotFound -> return jobError (IEEntityNotFound(string ref))
+                        | Error DEFieldNotFound ->
+                            let fieldName = field |> Option.map string |> Option.defaultValue ""
+                            return jobError (IEFieldNotFound(sprintf "%O.%s" ref fieldName))
+                    }
 
             handler next ctx
         | _ -> requestError (RIRequest "Query parameters schema and entity are required") next ctx
 
     let search (next: HttpFunc) (ctx: HttpContext) =
         let boolParam name =
-            match ctx.TryGetQueryStringValue name with
-            | None -> Ok false
-            | Some v ->
-                match Boolean.TryParse v with
-                | (true, b) -> Ok b
-                | _ -> Error(sprintf "Query parameter %s must be true or false" name)
+            match ctx.Request.Query.TryGetValue name with
+            | (false, _) -> Ok false
+            | (true, values) ->
+                match Seq.tryLast values with
+                // A bare flag, e.g. `?regex`.
+                | None
+                | Some "" -> Ok true
+                | Some v ->
+                    match Parsing.tryBool v with
+                    | Some b -> Ok b
+                    | None -> Error(sprintf "Query parameter %s must be true or false" name)
 
         let kinds =
             match ctx.TryGetQueryStringValue "kinds" with
@@ -297,8 +295,8 @@ let introspectionApi (serviceProvider: IServiceProvider) : Endpoint list =
             match ctx.TryGetQueryStringValue "limit" with
             | None -> Ok 200
             | Some v ->
-                match Int32.TryParse v with
-                | (true, n) when n > 0 -> Ok(min n 2000)
+                match Parsing.tryIntInvariant v with
+                | Some n when n > 0 -> Ok(min n 2000)
                 | _ -> Error "Query parameter limit must be a positive integer"
 
         let query =
@@ -315,17 +313,7 @@ let introspectionApi (serviceProvider: IServiceProvider) : Endpoint list =
                   Kinds = kinds
                   Limit = limit }
 
-            let handler =
-                utils.PerformReadJob
-                <| fun api ->
-                    requireRoot api
-                    <| fun () ->
-                        task {
-                            let! ret = api.Introspection.Search req
-                            return jobJson ret
-                        }
-
-            handler next ctx
+            rootJobs.ReadJson (fun introspection -> introspection.Search req) next ctx
         | Error e, _, _, _, _
         | _, Error e, _, _, _
         | _, _, Error e, _, _
@@ -342,14 +330,7 @@ let introspectionApi (serviceProvider: IServiceProvider) : Endpoint list =
             else if Encoding.UTF8.GetByteCount req.Source > maxCodeCheckSourceSize then
                 requestError (RIRequest(sprintf "Field source must not exceed %i bytes" maxCodeCheckSourceSize))
             else
-                utils.PerformReadJob
-                <| fun api ->
-                    requireRoot api
-                    <| fun () ->
-                        task {
-                            let! ret = api.Introspection.CheckCode req
-                            return jobJson ret
-                        }
+                rootJobs.ReadJson(fun introspection -> introspection.CheckCode req)
 
     let dryRun =
         safeBindJson
@@ -364,65 +345,58 @@ let introspectionApi (serviceProvider: IServiceProvider) : Endpoint list =
             match mode with
             | None -> requestError (RIRequest "Field mode must be one of: plan, full")
             | Some DRFull when not settings.AllowFullDryRun ->
-                utils.PerformWriteJob
-                <| fun api -> requireRoot api (fun () -> Task.FromResult(jobError IEFullDryRunDisabled))
+                rootJobs.Write(fun _ -> Task.FromResult(jobError IEFullDryRunDisabled))
             | Some mode ->
-                utils.PerformWriteJob
+                rootJobs.Write
                 <| fun api ->
-                    requireRoot api
-                    <| fun () ->
-                        let transaction =
-                            { Operations = req.Operations
-                              DeferConstraints = req.DeferConstraints
-                              ForceAllowBroken = req.ForceAllowBroken }
+                    let transaction =
+                        { Operations = req.Operations
+                          DeferConstraints = req.DeferConstraints
+                          ForceAllowBroken = req.ForceAllowBroken }
 
-                        api.Request.IsDryRun <- true
+                    api.Request.IsDryRun <- true
 
-                        // Nothing is committed: the request transaction is rolled back when the job ends.
-                        runHTTPTransaction api transaction
-                        <| fun ret ->
-                            task {
-                                let! validation = api.Request.Context.ValidateMigration mode
+                    // Nothing is committed: the request transaction is rolled back when the job ends.
+                    runHTTPTransaction api transaction
+                    <| fun ret ->
+                        task {
+                            let! validation = api.Request.Context.ValidateMigration mode
 
-                                return
-                                    jobJson
-                                        { Ok = validation.Ok
-                                          Errors = List.toArray validation.Errors
-                                          Results = ret.Results
-                                          Ddl = List.toArray validation.Ddl
-                                          BrokenObjects = List.toArray validation.BrokenObjects }
-                            }
+                            return
+                                jobJson
+                                    { Ok = validation.Ok
+                                      Errors = List.toArray validation.Errors
+                                      Results = ret.Results
+                                      Ddl = List.toArray validation.Ddl
+                                      BrokenObjects = List.toArray validation.BrokenObjects }
+                        }
 
     let runSql =
         safeBindJson
         <| fun (req: SqlHTTPRequest) ->
-            utils.PerformReadJob
+            rootJobs.Read
             <| fun api ->
-                requireRoot api
-                <| fun () ->
-                    if not settings.AllowRawSql then
-                        Task.FromResult(jobError IERawSqlDisabled)
-                    else
-                        match validateSqlRequest req with
-                        | Error e -> Task.FromResult(jobError (RIRequest e))
-                        | Ok req ->
-                            task {
-                                // Nothing is committed: the request transaction is rolled back when the job ends.
-                                match! api.Introspection.RunSql req with
-                                | Ok ret -> return jobJson ret
-                                | Error RSEUnsafeDatabase -> return jobError IERawSqlUnavailable
-                            }
+                if not settings.AllowRawSql then
+                    Task.FromResult(jobError IERawSqlDisabled)
+                else
+                    match validateSqlRequest req with
+                    | Error e -> Task.FromResult(jobError (RIRequest e))
+                    | Ok req ->
+                        task {
+                            // Nothing is committed: the request transaction is rolled back when the job ends.
+                            match! api.Introspection.RunSql req with
+                            | Ok ret -> return jobJson ret
+                            | Error RSEUnsafeDatabase -> return jobError IERawSqlUnavailable
+                        }
 
     let pgReport (name: string) : HttpHandler =
-        utils.PerformReadJob
+        rootJobs.Read
         <| fun api ->
-            requireRoot api
-            <| fun () ->
-                task {
-                    match! api.Introspection.PgReport name with
-                    | Some ret -> return jobJson ret
-                    | None -> return jobError (IEReportNotFound name)
-                }
+            task {
+                match! api.Introspection.PgReport name with
+                | Some ret -> return jobJson ret
+                | None -> return jobError (IEReportNotFound name)
+            }
 
     [ subRoute
           "/introspection"

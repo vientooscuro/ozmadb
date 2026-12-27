@@ -120,9 +120,9 @@ type RateLimiter
     ) =
     // The upgraded connection has already sent HTTP headers. Use the same
     // counter and client key without invoking HTTP response middleware.
-    member _.AllowRealtimeRead(clientId, limits, ct) =
+    member _.AllowWithoutResponse(clientId, limits, ct) =
         task {
-            let identity = ClientRequestIdentity(ClientId = "rate_limit:read:" + clientId)
+            let identity = ClientRequestIdentity(ClientId = clientId)
             let mutable allowed = true
 
             for limit in limits do

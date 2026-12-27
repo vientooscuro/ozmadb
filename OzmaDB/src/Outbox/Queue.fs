@@ -141,10 +141,11 @@ RETURNING
 
 let private maxResponseBodyLength = 4000
 
-let private truncate (maxLength: int) (text: string) =
-    if String.IsNullOrEmpty(text) then None
-    elif text.Length <= maxLength then Some text
-    else Some(text.Substring(0, maxLength))
+let private renderResponseBody (text: string) =
+    if String.IsNullOrEmpty text then
+        "NULL"
+    else
+        SQL.renderSqlTruncatedString maxResponseBodyLength text
 
 let completeClaimedOutboxMessage
     (query: QueryConnection)
@@ -156,11 +157,6 @@ let completeClaimedOutboxMessage
     task {
         // The body is kept because a 2xx does not mean success for every API:
         // plenty of them answer 200 with an error inside the payload.
-        let bodySql =
-            match truncate maxResponseBodyLength responseBody with
-            | Some body -> SQL.renderSqlString body
-            | None -> "NULL"
-
         let q =
             sprintf
                 """
@@ -174,7 +170,7 @@ WHERE id = %s
 """
                 outboxTableName
                 (SQL.renderSqlInt statusCode)
-                bodySql
+                (renderResponseBody responseBody)
                 (SQL.renderSqlInt messageId)
 
         let! _ = query.ExecuteNonQuery q Map.empty cancellationToken
@@ -192,8 +188,8 @@ let recordCallbackOutcome
     : Task =
     task {
         let errorSql =
-            match error |> Option.bind (truncate maxResponseBodyLength) with
-            | Some err -> SQL.renderSqlString err
+            match error with
+            | Some err -> SQL.renderSqlErrorText err
             | None -> "NULL"
 
         let q =
@@ -202,7 +198,7 @@ let recordCallbackOutcome
 UPDATE %s
 SET callback_completed_at = transaction_timestamp(),
     callback_error = %s
-WHERE id = %s
+WHERE id = %s AND callback_completed_at IS NULL
 """
                 outboxTableName
                 errorSql
@@ -220,13 +216,7 @@ let failClaimedOutboxMessage
     (cancellationToken: CancellationToken)
     : Task =
     task {
-        let maxErrorLength = 3000
-
-        let safeError =
-            if String.IsNullOrWhiteSpace(error) then "unknown"
-            elif error.Length <= maxErrorLength then error
-            else error.Substring(0, maxErrorLength)
-
+        let errorSql = SQL.renderSqlErrorText error
         let attemptsExceeded = message.Attempts > message.MaxRetries
 
         let retrySeconds =
@@ -252,7 +242,7 @@ WHERE id = %s
 """
                     outboxTableName
                     statusCodeSql
-                    (SQL.renderSqlString safeError)
+                    errorSql
                     (SQL.renderSqlInt message.Id)
             else
                 sprintf
@@ -267,7 +257,7 @@ WHERE id = %s
                     outboxTableName
                     (SQL.renderSqlInt retrySeconds)
                     statusCodeSql
-                    (SQL.renderSqlString safeError)
+                    errorSql
                     (SQL.renderSqlInt message.Id)
 
         let! _ = query.ExecuteNonQuery q Map.empty cancellationToken

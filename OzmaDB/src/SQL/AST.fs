@@ -698,14 +698,14 @@ type ValueExpr =
         member this.ToSQLString() = this.ToSQLString()
 
 and [<NoEquality; NoComparison>] AggExpr =
-    | AEAll of ValueExpr[] * WindowOrderColumn[]
-    | AEDistinct of ValueExpr * WindowOrderColumn[]
+    | AEAll of ValueExpr[] * OrderColumn[]
+    | AEDistinct of ValueExpr * OrderColumn[]
     | AEStar
 
     override this.ToString() = this.ToSQLString()
 
     member this.ToSQLString() =
-        let orderByString (orderBy: WindowOrderColumn[]) =
+        let orderByString (orderBy: OrderColumn[]) =
             if Array.isEmpty orderBy then
                 ""
             else
@@ -722,24 +722,9 @@ and [<NoEquality; NoComparison>] AggExpr =
     interface ISQLString with
         member this.ToSQLString() = this.ToSQLString()
 
-and [<NoEquality; NoComparison>] WindowOrderColumn =
-    { Expr: ValueExpr
-      Order: SortOrder option
-      Nulls: NullsOrder option }
-
-    override this.ToString() = this.ToSQLString()
-
-    member this.ToSQLString() =
-        let orderStr = optionToSQLString this.Order
-        let nullsStr = optionToSQLString this.Nulls
-        String.concatWithWhitespaces [ this.Expr.ToSQLString(); orderStr; nullsStr ]
-
-    interface ISQLString with
-        member this.ToSQLString() = this.ToSQLString()
-
 and [<NoEquality; NoComparison>] WindowClause =
     { PartitionBy: ValueExpr[]
-      OrderBy: WindowOrderColumn[] }
+      OrderBy: OrderColumn[] }
 
     override this.ToString() = this.ToSQLString()
 
@@ -1385,43 +1370,20 @@ let rec genericMapValueExpr (mapper: ValueExprGenericMapper) : ValueExpr -> Valu
 
     traverse
 
+and mapOrderColumn (func: ValueExpr -> ValueExpr) (col: OrderColumn) : OrderColumn =
+    { Expr = func col.Expr
+      Order = col.Order
+      Nulls = col.Nulls }
+
 and mapAggExpr (func: ValueExpr -> ValueExpr) : AggExpr -> AggExpr =
     function
-    | AEAll(exprs, orderBy) ->
-        let newOrderBy =
-            Array.map
-                (fun (col: WindowOrderColumn) ->
-                    { Expr = func col.Expr
-                      Order = col.Order
-                      Nulls = col.Nulls }
-                    : WindowOrderColumn)
-                orderBy
-
-        AEAll(Array.map func exprs, newOrderBy)
-    | AEDistinct(expr, orderBy) ->
-        let newOrderBy =
-            Array.map
-                (fun (col: WindowOrderColumn) ->
-                    { Expr = func col.Expr
-                      Order = col.Order
-                      Nulls = col.Nulls }
-                    : WindowOrderColumn)
-                orderBy
-
-        AEDistinct(func expr, newOrderBy)
+    | AEAll(exprs, orderBy) -> AEAll(Array.map func exprs, Array.map (mapOrderColumn func) orderBy)
+    | AEDistinct(expr, orderBy) -> AEDistinct(func expr, Array.map (mapOrderColumn func) orderBy)
     | AEStar -> AEStar
 
-and mapWindowClause (func: ValueExpr -> ValueExpr) : WindowClause -> WindowClause =
-    fun wnd ->
-        { PartitionBy = Array.map func wnd.PartitionBy
-          OrderBy =
-            Array.map
-                (fun (col: WindowOrderColumn) ->
-                    { Expr = func col.Expr
-                      Order = col.Order
-                      Nulls = col.Nulls }
-                    : WindowOrderColumn)
-                wnd.OrderBy }
+and mapWindowClause (func: ValueExpr -> ValueExpr) (wnd: WindowClause) : WindowClause =
+    { PartitionBy = Array.map func wnd.PartitionBy
+      OrderBy = Array.map (mapOrderColumn func) wnd.OrderBy }
 
 type ValueExprMapper =
     { Value: Value -> Value
@@ -1546,16 +1508,16 @@ and iterAggExpr (func: ValueExpr -> unit) : AggExpr -> unit =
     function
     | AEAll(exprs, orderBy) ->
         Array.iter func exprs
-        Array.iter (fun (col: WindowOrderColumn) -> func col.Expr) orderBy
+        Array.iter (fun (col: OrderColumn) -> func col.Expr) orderBy
     | AEDistinct(expr, orderBy) ->
         func expr
-        Array.iter (fun (col: WindowOrderColumn) -> func col.Expr) orderBy
+        Array.iter (fun (col: OrderColumn) -> func col.Expr) orderBy
     | AEStar -> ()
 
 and iterWindowClause (func: ValueExpr -> unit) : WindowClause -> unit =
     fun wnd ->
         Array.iter func wnd.PartitionBy
-        Array.iter (fun (col: WindowOrderColumn) -> func col.Expr) wnd.OrderBy
+        Array.iter (fun (col: OrderColumn) -> func col.Expr) wnd.OrderBy
 
 let emptyOrderLimitClause =
     { OrderBy = [||]

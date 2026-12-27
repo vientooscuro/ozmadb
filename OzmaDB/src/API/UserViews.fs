@@ -2,18 +2,20 @@ module OzmaDB.API.UserViews
 
 open FSharpPlus
 open System.Linq
+open System.Runtime.CompilerServices
 open System.Threading.Tasks
 open Microsoft.Extensions.Logging
 open Microsoft.EntityFrameworkCore
 
 open OzmaDB.OzmaUtils
 open OzmaDB.Exception
+open OzmaDB.Layout.Types
 open OzmaDB.OzmaQL.AST
 open OzmaDB.OzmaQL.Arguments
 open OzmaDB.OzmaQL.Compile
 open OzmaDB.OzmaQL.Query
 open OzmaDB.OzmaQL.Chunk
-open OzmaDB.OzmaQL.UsedReferences
+open OzmaDB.Layout.Types
 open OzmaDB.Permissions.Types
 open OzmaDB.Permissions.Apply
 open OzmaDB.Permissions.View
@@ -48,14 +50,6 @@ let private userViewComments
 
     String.concat "" [ sourceStr; roleStr ]
 
-// Same semantics as `getReadRole`, but keeps the role reference around so that the restricted
-// view can be memoized per role.
-let private getReadRoleWithRef =
-    function
-    | RTRoot -> None
-    | RTRole role when role.CanRead -> None
-    | RTRole role -> role.Role |> Option.map (fun r -> (role.Ref, r))
-
 // Restricting a view to a role rewrites the whole query AST, so go through the context cache
 // whenever we have a role reference to key it on.
 let private applyReadRole (ctx: IContext) (roleType: RoleType) (compiled: CompiledViewExpr) =
@@ -64,39 +58,72 @@ let private applyReadRole (ctx: IContext) (roleType: RoleType) (compiled: Compil
         match getReadRoleWithRef roleType with
         | None -> compiled
         | Some(Some roleRef, role) -> ctx.GetRoleView compiled roleRef role
-        | Some(None, role) ->
-            let appliedDb = applyPermissions ctx.Layout role compiled.UsedDatabase
-            applyRoleViewExpr ctx.Layout appliedDb compiled
+        | Some(None, role) -> restrictViewToRole ctx.Layout role compiled
+
+[<NoEquality; NoComparison>]
+type private ViewDependencies =
+    { Layout: Layout
+      Permissions: Permissions
+      Roots: ResolvedEntityRef[] }
+
+// Every role has its own restricted view object, so the view alone identifies the role.
+let private dependenciesCache =
+    ConditionalWeakTable<CompiledViewExpr, ViewDependencies>()
+
+// Only SELECT restrictions are evaluated when reading.
+let private findReadDependencies (ctx: IContext) roleType (compiled: CompiledViewExpr) =
+    let roots =
+        System.Collections.Generic.HashSet<ResolvedEntityRef>(Map.keys compiled.UsedDatabase)
+
+    let addRoot entity =
+        match ctx.Layout.FindEntity entity with
+        | Some e -> roots.Add e.Root |> ignore
+        | None -> ()
+
+    Seq.iter addRoot compiled.RootReads
+
+    match getReadRoleWithRef roleType with
+    | None -> ()
+    | Some(_, role) ->
+        for KeyValue(root, _) in compiled.UsedDatabase do
+            match Map.tryFind root role.Flattened.Entities with
+            | None -> ()
+            | Some allowed ->
+                for KeyValue(roleRef, access) in allowed.Roles do
+                    match ctx.Permissions.Find roleRef with
+                    | Some(Ok source) ->
+                        for entity in Map.keys access.Children do
+                            match source.Permissions.FindEntity entity with
+                            | Some(Ok permission) ->
+                                match Map.tryFind RKSelect permission.UsedDatabases with
+                                | None -> ()
+                                | Some db ->
+                                    for KeyValue(schema, entities) in db.Schemas do
+                                        for name in Map.keys entities.Entities do
+                                            addRoot { Schema = schema; Name = name }
+                            | _ -> ()
+                    | _ -> ()
+
+    Seq.toArray roots
 
 let private readDependencies (ctx: IContext) roleType (compiled: CompiledViewExpr) =
-    seq {
-        yield! Map.keys compiled.UsedDatabase
+    match dependenciesCache.TryGetValue compiled with
+    | true, cached when
+        obj.ReferenceEquals(cached.Layout, ctx.Layout)
+        && obj.ReferenceEquals(cached.Permissions, ctx.Permissions)
+        ->
+        cached.Roots
+    | _ ->
+        let roots = findReadDependencies ctx roleType compiled
 
-        for entity in compiled.RootReads do
-            match ctx.Layout.FindEntity entity with
-            | Some e -> yield e.Root
-            | None -> ()
+        dependenciesCache.AddOrUpdate(
+            compiled,
+            { Layout = ctx.Layout
+              Permissions = ctx.Permissions
+              Roots = roots }
+        )
 
-        match getReadRoleWithRef roleType with
-        | None -> ()
-        | Some(_, role) ->
-            for KeyValue(root, _) in compiled.UsedDatabase do
-                match Map.tryFind root role.Flattened.Entities with
-                | None -> ()
-                | Some allowed ->
-                    for KeyValue(roleRef, access) in allowed.Roles do
-                        match ctx.Permissions.Find roleRef with
-                        | Some(Ok source) ->
-                            for entity in Map.keys access.Children do
-                                match source.Permissions.FindEntity entity with
-                                | Some(Ok permission) ->
-                                    for db in Map.values permission.UsedDatabases do
-                                        yield! flattenUsedDatabase ctx.Layout db |> Map.keys
-                                | _ -> ()
-                        | _ -> ()
-    }
-    |> Seq.distinct
-    |> Seq.toArray
+        roots
 
 let private removeColumnAttributes (col: UserViewColumn) =
     { col with
@@ -118,11 +145,35 @@ let private applyFlags (flags: UserViewFlags) (view: PrefetchedUserView) =
 
     view
 
+let private applyChunk
+    (layout: Layout)
+    (chunk: ResolvedQueryChunk)
+    (compiled: CompiledViewExpr)
+    : ArgumentValuesMap * CompiledViewExpr =
+    let (extraLocalArgs, compiled) =
+        if
+            Option.isSome compiled.RequestLinesNumberPlaceholderId
+            && not compiled.DeferRequestLinesNumber
+        then
+            let (extraLocalArgs, query, baseQuery) =
+                queryExprChunkWithRequestLinesBase layout chunk compiled.Query
+
+            (extraLocalArgs,
+             { compiled with
+                 Query = query
+                 RequestLinesNumberBaseExpression = Some baseQuery.Expression })
+        else
+            let (extraLocalArgs, query) = queryExprChunk layout chunk compiled.Query
+            (extraLocalArgs, { compiled with Query = query })
+
+    (Map.mapKeys PLocal extraLocalArgs, compiled)
+
 type UserViewsAPI(api: IOzmaDBAPI) =
     let rctx = api.Request
     let ctx = rctx.Context
     let logger = ctx.LoggerFactory.CreateLogger<UserViewsAPI>()
 
+    // Only hides named user views, see `RoleDeniedUserView`. Rows are protected by entity permissions.
     let checkDeniedUserView (ref: ResolvedUserViewRef) : Result<unit, UserViewErrorInfo> =
         match rctx.User.Effective.Type with
         | RTRoot -> Ok()
@@ -238,24 +289,7 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                             let chunk = Option.defaultValue emptySourceQueryChunk req.Chunk
                             let resolvedChunk = resolveViewExprChunk ctx.Layout compiled chunk
 
-                            let (extraLocalArgs, query, baseQuery) =
-                                if Option.isSome compiled.RequestLinesNumberPlaceholderId then
-                                    queryExprChunkWithRequestLinesBase ctx.Layout resolvedChunk compiled.Query
-                                else
-                                    let (extraLocalArgs, query) = queryExprChunk ctx.Layout resolvedChunk compiled.Query
-
-                                    (extraLocalArgs, query, query)
-
-                            let extraArgValues = Map.mapKeys PLocal extraLocalArgs
-
-                            let compiled =
-                                { compiled with
-                                    Query = query
-                                    RequestLinesNumberBaseExpression =
-                                        if Option.isSome compiled.RequestLinesNumberPlaceholderId then
-                                            Some baseQuery.Expression
-                                        else
-                                            None }
+                            let (extraArgValues, compiled) = applyChunk ctx.Layout resolvedChunk compiled
 
                             let maybeArgs =
                                 Option.map
@@ -303,6 +337,8 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                     try
                         let compiled = applyReadRole ctx rctx.User.Effective.Type uv.UserView.Compiled
 
+                        let dependencies = readDependencies ctx rctx.User.Effective.Type compiled
+
                         let chunk = Option.defaultValue emptySourceQueryChunk req.Chunk
                         let resolvedChunk = resolveViewExprChunk ctx.Layout compiled chunk
 
@@ -310,39 +346,16 @@ type UserViewsAPI(api: IOzmaDBAPI) =
 
                         // Counting all matching rows requires running the query without a limit, which
                         // roughly doubles the cost. Clients that render the count lazily ask us to skip it.
-                        let deferRequestLinesNumber =
-                            flags.DeferRequestLinesNumber
-                            && Option.isSome compiled.RequestLinesNumberPlaceholderId
-
-                        let (extraLocalArgs, query, baseQuery) =
-                            if
-                                Option.isSome compiled.RequestLinesNumberPlaceholderId
-                                && not deferRequestLinesNumber
-                            then
-                                queryExprChunkWithRequestLinesBase ctx.Layout resolvedChunk compiled.Query
-                            else
-                                let (extraLocalArgs, query) = queryExprChunk ctx.Layout resolvedChunk compiled.Query
-                                (extraLocalArgs, query, query)
-
-                        let extraArgValues = Map.mapKeys PLocal extraLocalArgs
-
                         let compiled =
                             { compiled with
-                                Query = query
-                                DeferRequestLinesNumber = deferRequestLinesNumber
-                                RequestLinesNumberBaseExpression =
-                                    if
-                                        Option.isSome compiled.RequestLinesNumberPlaceholderId
-                                        && not deferRequestLinesNumber
-                                    then
-                                        Some baseQuery.Expression
-                                    else
-                                        None }
+                                DeferRequestLinesNumber =
+                                    flags.DeferRequestLinesNumber
+                                    && Option.isSome compiled.RequestLinesNumberPlaceholderId }
+
+                        let (extraArgValues, compiled) = applyChunk ctx.Layout resolvedChunk compiled
 
                         let arguments =
                             convertQueryArguments rctx.GlobalArguments extraArgValues req.Args compiled.Query.Arguments
-
-                        let dependencies = readDependencies ctx rctx.User.Effective.Type compiled
 
                         let tracked =
                             track
@@ -416,7 +429,8 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                                     { Info = uv.Info
                                       Realtime = snapshot
                                       Result = result
-                                      DeferredRequestLinesNumber = deferRequestLinesNumber }
+                                      DeferredRequestLinesNumber = compiled.DeferRequestLinesNumber }
+                                  Tracked = tracked
                                   Page = page
                                   Delta = delta }
                     with
