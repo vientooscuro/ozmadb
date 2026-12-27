@@ -1497,10 +1497,11 @@ for insert into
                         let! ret = anonymousViewsIndex.GetItem(query, ItemCreator(createNew))
 
                         if not isPrivileged && ret.UserView.UserView.Resolved.Privileged then
-                            // Just to throw the exception properly.
-                            createNew query |> ignore
-
-                        return ret.UserView
+                            // Throws the exception with a proper explanation.
+                            let! unprivileged = createNew query
+                            return unprivileged.UserView
+                        else
+                            return ret.UserView
                     }
 
                 let getAnonymousCommand (isPrivileged: bool) (query: string) : Task<CompiledCommandExpr> =
@@ -1521,10 +1522,11 @@ for insert into
                         let! ret = anonymousCommandsIndex.GetItem(query, ItemCreator(createNew))
 
                         if not isPrivileged && ret.Privileged then
-                            // Just to throw the exception properly.
-                            createNew query |> ignore
-
-                        return ret.Command
+                            // Throws the exception with a proper explanation.
+                            let! unprivileged = createNew query
+                            return unprivileged.Command
+                        else
+                            return ret.Command
                     }
 
 
