@@ -4160,7 +4160,7 @@ let private resolveArgumentsMap
     (callbacks: ResolveCallbacks)
     (rawArguments: ParsedArgumentsMap)
     (flags: ExprResolutionFlags)
-    : ResolvedArgumentsMap * FindArgument =
+    : ResolvedArgumentsMap * FindArgument * bool =
     let resolveOne name arg =
         if not <| flags.AllowInternalNames then
             checkName name
@@ -4175,7 +4175,12 @@ let private resolveArgumentsMap
         | PGlobal name -> Map.tryFind name globalArgumentTypes
 
     let attrsQualifier =
-        QueryResolver(callbacks, getHalfArgument, emptyExprResolutionFlags)
+        QueryResolver(
+            callbacks,
+            getHalfArgument,
+            { emptyExprResolutionFlags with
+                AnyFunction = flags.AnyFunction }
+        )
 
     let resolveAttrs name (arg: ResolvedArgument) =
         let rawArg = OrderedMap.find name rawArguments
@@ -4189,16 +4194,18 @@ let private resolveArgumentsMap
         | PLocal _ as arg -> OrderedMap.tryFind arg localArguments
         | PGlobal name -> Map.tryFind name globalArgumentTypes
 
-    (localArguments, getArgument)
+    (localArguments, getArgument, attrsQualifier.Privileged)
 
 let private getArgumentsQualifier
     (callbacks: ResolveCallbacks)
     (arguments: ParsedArgumentsMap)
     (flags: ExprResolutionFlags)
     =
-    let (localArguments, getArgument) = resolveArgumentsMap callbacks arguments flags
+    let (localArguments, getArgument, isPrivileged) =
+        resolveArgumentsMap callbacks arguments flags
+
     let qualifier = QueryResolver(callbacks, getArgument, flags)
-    (localArguments, qualifier)
+    (localArguments, qualifier, isPrivileged)
 
 let resolveSelectExpr
     (callbacks: ResolveCallbacks)
@@ -4206,7 +4213,7 @@ let resolveSelectExpr
     (flags: ExprResolutionFlags)
     (select: ParsedSelectExpr)
     : ResolvedArgumentsMap * ResolvedSelectExpr =
-    let (localArguments, qualifier) = getArgumentsQualifier callbacks arguments flags
+    let (localArguments, qualifier, _) = getArgumentsQualifier callbacks arguments flags
     let (info, qQuery) = qualifier.ResolveSelectExpr subExprSelectFlags select
 
     if Array.length info.Fields <> 1 then
@@ -4225,7 +4232,7 @@ let resolveSingleFieldExpr
     (fromMapping: SingleFromMapping)
     (expr: ParsedFieldExpr)
     : SingleFieldExprInfo * ResolvedFieldExpr =
-    let (localArguments, qualifier) = getArgumentsQualifier callbacks arguments flags
+    let (localArguments, qualifier, _) = getArgumentsQualifier callbacks arguments flags
     let (exprInfo, qExpr) = qualifier.ResolveSingleFieldExpr fromMapping expr
 
     let singleInfo =
@@ -4253,7 +4260,7 @@ let resolveViewExpr
     (flags: ExprResolutionFlags)
     (viewExpr: ParsedViewExpr)
     : ResolvedViewExpr =
-    let (localArguments, qualifier) =
+    let (localArguments, qualifier, privilegedArguments) =
         getArgumentsQualifier callbacks viewExpr.Arguments flags
 
     let (info, qQuery) = qualifier.ResolveSelectExpr viewExprSelectFlags viewExpr.Select
@@ -4268,14 +4275,14 @@ let resolveViewExpr
       Arguments = localArguments
       Select = relabelSelectExpr qQuery
       MainEntity = mainEntity
-      Privileged = qualifier.Privileged }
+      Privileged = qualifier.Privileged || privilegedArguments }
 
 let resolveCommandExpr
     (callbacks: ResolveCallbacks)
     (flags: ExprResolutionFlags)
     (cmdExpr: ParsedCommandExpr)
     : ResolvedCommandExpr =
-    let (localArguments, qualifier) =
+    let (localArguments, qualifier, privilegedArguments) =
         getArgumentsQualifier callbacks cmdExpr.Arguments flags
 
     let (results, qCommand) =
@@ -4284,7 +4291,7 @@ let resolveCommandExpr
     { Pragmas = Map.filter (fun name v -> Set.contains name allowedPragmas) cmdExpr.Pragmas
       Arguments = localArguments
       Command = relabelDataExpr qCommand
-      Privileged = qualifier.Privileged }
+      Privileged = qualifier.Privileged || privilegedArguments }
 
 type SimpleColumnMeta =
     { IsInner: bool
