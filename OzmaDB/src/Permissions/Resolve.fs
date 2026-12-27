@@ -629,7 +629,7 @@ type private Phase1Resolver
                 | Some s -> s
 
             match resolveRole newStack parentRef parentRole with
-            | Ok role -> role.Flattened
+            | Ok role -> role
             | Error e -> raisefWithInner ResolvePermissionsParentException e.Error "Error in parent %O" parentRef
 
         let resolver =
@@ -647,52 +647,29 @@ type private Phase1Resolver
                 ref
             )
 
-        let flattenedParents =
-            role.Parents
-            |> Set.toSeq
-            |> Seq.map resolveParent
-            |> Seq.fold unionFlatRoles emptyFlatRole
+        let parents = role.Parents |> Seq.map resolveParent |> Seq.toArray
 
         let resolvedDb = resolver.ResolveAllowedDatabase()
 
         let flattened =
             { Entities = Map.map (fun name roleEntity -> { Roles = Map.singleton ref roleEntity }) resolver.Flattened }
 
-        // Collect denied user views from all parents (union) plus this role's own.
-        let parentDeniedUserViews =
-            role.Parents
-            |> Set.toSeq
-            |> Seq.collect (fun parentRef ->
-                match Map.tryFind parentRef resolved with
-                | Some(Ok r) -> r.DeniedUserViews |> Set.toSeq
-                | _ -> Seq.empty)
-            |> Set.ofSeq
+        let ownRole =
+            { Parents = role.Parents
+              Permissions = resolvedDb
+              Flattened = flattened
+              DeniedUserViews = role.DeniedUserViews
+              PrivilegedActions = role.PrivilegedActions
+              PrivilegedTriggers = role.PrivilegedTriggers }
 
-        // Collect privileged actions/triggers from all parents (union) plus this role's own.
-        let parentPrivilegedActions =
-            role.Parents
-            |> Set.toSeq
-            |> Seq.collect (fun parentRef ->
-                match Map.tryFind parentRef resolved with
-                | Some(Ok r) -> r.PrivilegedActions |> Set.toSeq
-                | _ -> Seq.empty)
-            |> Set.ofSeq
+        let inheritFrom (role: ResolvedRole) (parent: ResolvedRole) =
+            { role with
+                Flattened = unionFlatRoles parent.Flattened role.Flattened
+                DeniedUserViews = Set.union parent.DeniedUserViews role.DeniedUserViews
+                PrivilegedActions = unionSourcePrivileges parent.PrivilegedActions role.PrivilegedActions
+                PrivilegedTriggers = unionSourcePrivileges parent.PrivilegedTriggers role.PrivilegedTriggers }
 
-        let parentPrivilegedTriggers =
-            role.Parents
-            |> Set.toSeq
-            |> Seq.collect (fun parentRef ->
-                match Map.tryFind parentRef resolved with
-                | Some(Ok r) -> r.PrivilegedTriggers |> Set.toSeq
-                | _ -> Seq.empty)
-            |> Set.ofSeq
-
-        { Parents = role.Parents
-          Permissions = resolvedDb
-          Flattened = unionFlatRoles flattenedParents flattened
-          DeniedUserViews = Set.union parentDeniedUserViews role.DeniedUserViews
-          PrivilegedActions = Set.union parentPrivilegedActions role.PrivilegedActions
-          PrivilegedTriggers = Set.union parentPrivilegedTriggers role.PrivilegedTriggers }
+        Array.fold inheritFrom ownRole parents
 
     and resolveRole
         (stack: Set<ResolvedRoleRef>)
@@ -749,3 +726,16 @@ let resolvePermissions
         Phase1Resolver(logger, systemSchemas, layout, forceAllowBroken, hasUserView, source)
 
     phase1.ResolvePermissions()
+
+// Denied views are stored by name, so a mistake or a rename would silently make a view visible.
+let checkDeniedUserViews (hasUserView: HasUserView) (source: SourcePermissions) : unit =
+    for KeyValue(schemaName, schema) in source.Schemas do
+        for KeyValue(roleName, role) in schema.Roles do
+            for ref in role.DeniedUserViews do
+                if not <| hasUserView ref then
+                    raisef
+                        ResolvePermissionsException
+                        "Role %O.%O denies access to user view %O, which does not exist"
+                        schemaName
+                        roleName
+                        ref

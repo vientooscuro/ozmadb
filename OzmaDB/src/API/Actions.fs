@@ -4,20 +4,10 @@ open System.Threading.Tasks
 open Microsoft.Extensions.Logging
 open Newtonsoft.Json.Linq
 
-open OzmaDB.OzmaQL.AST
-open OzmaDB.Actions.Types
 open OzmaDB.Actions.Run
-open OzmaDB.Permissions.Source
 open OzmaDB.Permissions.Types
 open OzmaDB.API.Types
 open OzmaDB.Exception
-
-let private isActionPrivileged (actionRef: ActionRef) (role: ResolvedRole) : bool =
-    role.PrivilegedActions
-    |> Set.exists (function
-        | SPAAll -> true
-        | SPASchema schema -> schema = actionRef.Schema
-        | SPAAction ref -> ref = actionRef)
 
 type ActionsAPI(api: IOzmaDBAPI) =
     let rctx = api.Request
@@ -36,11 +26,9 @@ type ActionsAPI(api: IOzmaDBAPI) =
                     try
                         let shouldElevate =
                             match rctx.User.Effective.Type with
-                            | RTRoot -> false
-                            | RTRole roleInfo ->
-                                match roleInfo.Role with
-                                | Some role -> isActionPrivileged req.Action role
-                                | None -> false
+                            | RTRole { Role = Some role } ->
+                                isPrivileged req.Action.Schema req.Action role.PrivilegedActions
+                            | _ -> false
 
                         return!
                             rctx.RunWithSource(ESAction req.Action)
@@ -55,12 +43,7 @@ type ActionsAPI(api: IOzmaDBAPI) =
                                         }
 
                                     if shouldElevate then
-                                        let! result = rctx.PretendRole { AsRole = PRRoot } <| fun () -> runAction ()
-
-                                        return
-                                            match result with
-                                            | Ok r -> r
-                                            | Error _ -> failwith "Unexpected PretendRole error when elevating action"
+                                        return! rctx.RunAsRoot runAction
                                     else
                                         return! runAction ()
                                 }

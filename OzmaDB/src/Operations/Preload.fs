@@ -662,6 +662,39 @@ let checkBrokenPermissions
         do! markBrokenPermissions conn.System perms cancellationToken
     }
 
+// `role_denied_user_views` used to reference `user_views`. Fill the new columns before the layout migration drops the old one.
+let private migrateDeniedUserViews (conn: DatabaseTransaction) (cancellationToken: CancellationToken) : Task =
+    task {
+        let query = conn.Connection.Query
+
+        let! oldColumn =
+            query.ExecuteValueQuery
+                "SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'role_denied_user_views' AND column_name = 'user_view_id'"
+                Map.empty
+                cancellationToken
+
+        if Option.isSome oldColumn then
+            let! _ =
+                query.ExecuteNonQuery
+                    "ALTER TABLE public.role_denied_user_views ADD COLUMN user_view_schema_id int, ADD COLUMN user_view_name text"
+                    Map.empty
+                    cancellationToken
+
+            let! _ =
+                query.ExecuteNonQuery
+                    "UPDATE public.role_denied_user_views AS denied SET user_view_schema_id = uv.schema_id, user_view_name = uv.name FROM public.user_views AS uv WHERE uv.id = denied.user_view_id"
+                    Map.empty
+                    cancellationToken
+
+            let! _ =
+                query.ExecuteNonQuery
+                    "ALTER TABLE public.role_denied_user_views ALTER COLUMN user_view_schema_id SET NOT NULL, ALTER COLUMN user_view_name SET NOT NULL, DROP COLUMN user_view_id"
+                    Map.empty
+                    cancellationToken
+
+            ()
+    }
+
 // Returns only user meta
 let initialMigratePreload
     (logger: ILogger)
@@ -675,6 +708,7 @@ let initialMigratePreload
         let sourcePreloadLayout = preloadLayout preload
         let preloadLayout = resolveLayout false sourcePreloadLayout
         let (_, newSystemMeta) = buildFullLayoutMeta preloadLayout preloadLayout
+        do! migrateDeniedUserViews conn cancellationToken
         let! currentMeta = buildDatabaseMeta conn cancellationToken |> Task.map correlateDatabaseMeta
         let currentSystemMeta = filterPreloadedMeta preload currentMeta
 

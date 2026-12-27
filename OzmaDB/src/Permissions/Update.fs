@@ -12,15 +12,36 @@ open OzmaDB.Operations.Update
 open OzmaDB.OzmaQL.AST
 open OzmaDB.Permissions.Source
 open OzmaDB.Permissions.Types
+open OzmaDB.Permissions.Schema
 open OzmaDB.Triggers.Types
 
-type private PermissionsUpdater
-    (db: SystemContext, allSchemas: Schema seq, userViews: Map<ResolvedUserViewRef, UserView>) as this =
+type private PrivilegeIds =
+    { Actions: Map<ResolvedEntityRef, int>
+      Triggers: Map<TriggerRef, int> }
+
+// Rows that only link a role to another object have nothing to update.
+let private wantedLinks (refs: Set<'ref>) : Map<'ref, unit> =
+    refs |> Seq.map (fun ref -> (ref, ())) |> Map.ofSeq
+
+let private existingLinks (refOf: 'link -> 'ref) (links: 'link seq) : Map<'ref, 'link> =
+    links |> Seq.ofObj |> Seq.map (fun link -> (refOf link, link)) |> Map.ofSeq
+
+let private keepLink _ref () _link = ()
+
+type private PermissionsUpdater(db: SystemContext, allSchemas: Schema seq, privilegeIds: PrivilegeIds) as this =
     inherit SystemUpdater(db)
 
     let allEntitiesMap = makeAllEntitiesMap allSchemas
-    let allActionsMap = makeAllActionsMap allSchemas
-    let allTriggersMap = makeAllTriggersMap allSchemas
+
+    let allSchemasMap =
+        allSchemas
+        |> Seq.map (fun schema -> (OzmaQLName schema.Name, schema))
+        |> Map.ofSeq
+
+    let findOrFail (what: string) (ref: 'ref) (objects: Map<'ref, 'obj>) : 'obj =
+        match Map.tryFind ref objects with
+        | Some obj -> obj
+        | None -> raisef SystemUpdaterException "Unknown %s %O" what ref
 
     let updateAllowedField (field: SourceAllowedField) (existingField: RoleColumnField) : unit =
         existingField.Insert <- field.Insert
@@ -58,93 +79,32 @@ type private PermissionsUpdater
         existingEntity.Delete <- Option.toObj entity.Delete
 
     let updateAllowedActions (role: SourceRole) (existingRole: Role) : unit =
-        let oldActionsMap =
-            existingRole.AllowedActions
-            |> Seq.ofObj
-            |> Seq.map (fun ra ->
-                ({ Schema = OzmaQLName ra.Action.Schema.Name
-                   Name = OzmaQLName ra.Action.Name },
-                 ra))
-            |> Map.ofSeq
+        let createFunc ref =
+            RoleAllowedAction(ActionId = findOrFail "action" ref privilegeIds.Actions, Role = existingRole)
 
-        let newActionsMap =
-            role.PrivilegedActions
-            |> Set.toSeq
-            |> Seq.choose (function
-                | SPAAction ref -> Some(ref, ())
-                | _ -> None)
-            |> Map.ofSeq
-
-        let updateFunc _ref () (_existing: RoleAllowedAction) = ()
-
-        let createFunc (actionRef: ResolvedEntityRef) =
-            let action =
-                match Map.tryFind actionRef allActionsMap with
-                | Some id -> id
-                | None -> raisef SystemUpdaterException "Unknown action %O" actionRef
-
-            RoleAllowedAction(Action = action, Role = existingRole)
-
-        ignore
-        <| this.UpdateDifference updateFunc createFunc newActionsMap oldActionsMap
+        existingLinks (fun (link: RoleAllowedAction) -> actionRefOf link.Action) existingRole.AllowedActions
+        |> this.UpdateDifference keepLink createFunc (wantedLinks role.PrivilegedActions.Refs)
+        |> ignore
 
     let updateAllowedTriggers (role: SourceRole) (existingRole: Role) : unit =
-        let oldTriggersMap =
-            existingRole.AllowedTriggers
-            |> Seq.ofObj
-            |> Seq.map (fun rt ->
-                ({ Schema = OzmaQLName rt.Trigger.Schema.Name
-                   Entity =
-                     { Schema = OzmaQLName rt.Trigger.TriggerEntity.Schema.Name
-                       Name = OzmaQLName rt.Trigger.TriggerEntity.Name }
-                   Name = OzmaQLName rt.Trigger.Name },
-                 rt))
-            |> Map.ofSeq
+        let createFunc ref =
+            RoleAllowedTrigger(TriggerId = findOrFail "trigger" ref privilegeIds.Triggers, Role = existingRole)
 
-        let newTriggersMap =
-            role.PrivilegedTriggers
-            |> Set.toSeq
-            |> Seq.choose (function
-                | SPTTrigger ref -> Some(ref, ())
-                | _ -> None)
-            |> Map.ofSeq
-
-        let updateFunc _ref () (_existing: RoleAllowedTrigger) = ()
-
-        let createFunc (triggerRef: TriggerRef) =
-            let trigger =
-                match Map.tryFind triggerRef allTriggersMap with
-                | Some id -> id
-                | None -> raisef SystemUpdaterException "Unknown trigger %O" triggerRef
-
-            RoleAllowedTrigger(Trigger = trigger, Role = existingRole)
-
-        ignore
-        <| this.UpdateDifference updateFunc createFunc newTriggersMap oldTriggersMap
+        existingLinks (fun (link: RoleAllowedTrigger) -> triggerRefOf link.Trigger) existingRole.AllowedTriggers
+        |> this.UpdateDifference keepLink createFunc (wantedLinks role.PrivilegedTriggers.Refs)
+        |> ignore
 
     let updateDeniedUserViews (role: SourceRole) (existingRole: Role) : unit =
-        let oldViewsMap =
-            existingRole.DeniedUserViews
-            |> Seq.ofObj
-            |> Seq.map (fun denied ->
-                let ref: ResolvedUserViewRef =
-                    { Schema = OzmaQLName denied.UserView.Schema.Name
-                      Name = OzmaQLName denied.UserView.Name }
-
-                (ref, denied))
-            |> Map.ofSeq
-
-        let newViewsMap =
-            role.DeniedUserViews |> Set.toSeq |> Seq.map (fun ref -> (ref, ())) |> Map.ofSeq
-
-        let updateFunc _ref () (_existing: RoleDeniedUserView) = ()
-
         let createFunc (ref: ResolvedUserViewRef) =
-            match Map.tryFind ref userViews with
-            | Some userView -> RoleDeniedUserView(UserView = userView, Role = existingRole)
-            | None -> raisef SystemUpdaterException "Unknown user view %O" ref
+            RoleDeniedUserView(
+                UserViewSchema = findOrFail "schema" ref.Schema allSchemasMap,
+                UserViewName = string ref.Name,
+                Role = existingRole
+            )
 
-        ignore <| this.UpdateDifference updateFunc createFunc newViewsMap oldViewsMap
+        existingLinks deniedUserViewRefOf existingRole.DeniedUserViews
+        |> this.UpdateDifference keepLink createFunc (wantedLinks role.DeniedUserViews)
+        |> ignore
 
     let updateAllowedDatabase (role: SourceRole) (existingRole: Role) : unit =
         let oldEntitiesMap =
@@ -173,25 +133,10 @@ type private PermissionsUpdater
         existingRole.AllowAllInsert <- role.AllowAllInsert
         existingRole.AllowAllUpdate <- role.AllowAllUpdate
         existingRole.AllowAllDelete <- role.AllowAllDelete
-        existingRole.AllowAllActions <- Set.contains SPAAll role.PrivilegedActions
-
-        existingRole.AllowAllActionsForSchemas <-
-            role.PrivilegedActions
-            |> Set.toSeq
-            |> Seq.choose (function
-                | SPASchema(OzmaQLName s) -> Some s
-                | _ -> None)
-            |> Array.ofSeq
-
-        existingRole.AllowAllTriggers <- Set.contains SPTAll role.PrivilegedTriggers
-
-        existingRole.AllowAllTriggersForSchemas <-
-            role.PrivilegedTriggers
-            |> Set.toSeq
-            |> Seq.choose (function
-                | SPTSchema(OzmaQLName s) -> Some s
-                | _ -> None)
-            |> Array.ofSeq
+        existingRole.AllowAllActions <- role.PrivilegedActions.All
+        existingRole.AllowAllActionsForSchemas <- role.PrivilegedActions.Schemas |> Seq.map string |> Array.ofSeq
+        existingRole.AllowAllTriggers <- role.PrivilegedTriggers.All
+        existingRole.AllowAllTriggersForSchemas <- role.PrivilegedTriggers.Schemas |> Seq.map string |> Array.ofSeq
 
         let updateFunc = updateAllowedEntity
 
@@ -236,6 +181,89 @@ type private PermissionsUpdater
 
     member this.UpdateSchemas schemas existingSchemas = updateSchemas schemas existingSchemas
 
+let private getPrivilegeIds
+    (db: SystemContext)
+    (permissions: SourcePermissions)
+    (cancellationToken: CancellationToken)
+    : Task<PrivilegeIds> =
+    task {
+        let roles =
+            permissions.Schemas
+            |> Map.values
+            |> Seq.collect (fun schema -> Map.values schema.Roles)
+            |> Seq.cache
+
+        let actionNames =
+            roles
+            |> Seq.collect (fun role -> role.PrivilegedActions.Refs)
+            |> Seq.map (fun ref -> string ref.Name)
+            |> Seq.distinct
+            |> Seq.toArray
+
+        let triggerNames =
+            roles
+            |> Seq.collect (fun role -> role.PrivilegedTriggers.Refs)
+            |> Seq.map (fun ref -> string ref.Name)
+            |> Seq.distinct
+            |> Seq.toArray
+
+        let! actions =
+            task {
+                if Array.isEmpty actionNames then
+                    return Map.empty
+                else
+                    let! rows =
+                        db.Actions
+                            .AsQueryable()
+                            .Where(fun action -> actionNames.Contains(action.Name))
+                            .Select(fun action -> struct (action.Id, action.Schema.Name, action.Name))
+                            .ToArrayAsync(cancellationToken)
+
+                    return
+                        rows
+                        |> Seq.map (fun struct (id, schemaName, name) ->
+                            ({ Schema = OzmaQLName schemaName
+                               Name = OzmaQLName name }
+                            : ResolvedEntityRef),
+                            id)
+                        |> Map.ofSeq
+            }
+
+        let! triggers =
+            task {
+                if Array.isEmpty triggerNames then
+                    return Map.empty
+                else
+                    let! rows =
+                        db.Triggers
+                            .AsQueryable()
+                            .Where(fun trigger -> triggerNames.Contains(trigger.Name))
+                            .Select(fun trigger ->
+                                struct (trigger.Id,
+                                        trigger.Schema.Name,
+                                        trigger.TriggerEntity.Schema.Name,
+                                        trigger.TriggerEntity.Name,
+                                        trigger.Name))
+                            .ToArrayAsync(cancellationToken)
+
+                    return
+                        rows
+                        |> Seq.map (fun struct (id, schemaName, entitySchemaName, entityName, name) ->
+                            ({ Schema = OzmaQLName schemaName
+                               Entity =
+                                 { Schema = OzmaQLName entitySchemaName
+                                   Name = OzmaQLName entityName }
+                               Name = OzmaQLName name }
+                            : TriggerRef),
+                            id)
+                        |> Map.ofSeq
+            }
+
+        return
+            { Actions = actions
+              Triggers = triggers }
+    }
+
 let updatePermissions
     (db: SystemContext)
     (roles: SourcePermissions)
@@ -254,43 +282,8 @@ let updatePermissions
                 |> Seq.filter (fun (name, schema) -> Map.containsKey name roles.Schemas)
                 |> Map.ofSeq
 
-            let deniedViews =
-                roles.Schemas
-                |> Map.values
-                |> Seq.collect (fun schema -> Map.values schema.Roles)
-                |> Seq.collect (fun role -> role.DeniedUserViews)
-                |> Set.ofSeq
-
-            let! userViews =
-                task {
-                    if Set.isEmpty deniedViews then
-                        return Map.empty
-                    else
-                        let names =
-                            deniedViews
-                            |> Seq.map (fun ref -> string ref.Name)
-                            |> Seq.distinct
-                            |> Seq.toArray
-
-                        let! views =
-                            db.UserViews
-                                .AsTracking()
-                                .Include(fun uv -> uv.Schema)
-                                .Where(fun uv -> names.Contains(uv.Name))
-                                .ToListAsync(cancellationToken)
-
-                        return
-                            views
-                            |> Seq.map (fun uv ->
-                                let ref: ResolvedUserViewRef =
-                                    { Schema = OzmaQLName uv.Schema.Name
-                                      Name = OzmaQLName uv.Name }
-
-                                (ref, uv))
-                            |> Map.ofSeq
-                }
-
-            let updater = PermissionsUpdater(db, allSchemas, userViews)
+            let! privilegeIds = getPrivilegeIds db roles cancellationToken
+            let updater = PermissionsUpdater(db, allSchemas, privilegeIds)
             ignore <| updater.UpdateSchemas roles.Schemas schemasMap
             return updater
         }

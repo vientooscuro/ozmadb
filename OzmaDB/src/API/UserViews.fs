@@ -71,6 +71,7 @@ type UserViewsAPI(api: IOzmaDBAPI) =
     let ctx = rctx.Context
     let logger = ctx.LoggerFactory.CreateLogger<UserViewsAPI>()
 
+    // Only hides named user views, see `RoleDeniedUserView`. Rows are protected by entity permissions.
     let checkDeniedUserView (ref: ResolvedUserViewRef) : Result<unit, UserViewErrorInfo> =
         match rctx.User.Effective.Type with
         | RTRoot -> Ok()

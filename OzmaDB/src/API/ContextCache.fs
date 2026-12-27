@@ -1322,8 +1322,17 @@ for insert into
                             if not <| preloadPermissionsAreUnchanged sourcePermissions preload then
                                 raise <| ContextException(GEMigration("Cannot modify preloaded permissions"))
 
+                            // Generated views come and go with the layout, so denies for them can stay unused.
+                            let canDenyUserView (ref: ResolvedUserViewRef) =
+                                match Map.tryFind ref.Schema sourceUserViews.Schemas with
+                                | Some { GeneratorScript = Some _ } -> true
+                                | _ -> Option.isSome (sourceUserViews.Find ref)
+
                             let permissions =
                                 try
+                                    if not forceAllowBroken then
+                                        checkDeniedUserViews canDenyUserView sourcePermissions
+
                                     resolvePermissions
                                         layout
                                         (userViews.Find >> Option.bind Result.getOption >> Option.isSome)

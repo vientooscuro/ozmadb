@@ -69,3 +69,13 @@ def test_superuser_role_does_not_unlock_changes(views, command):
     resp = views.call_as("reader", "runCommand", command.format(f"{SCHEMA}.x_public"), {})
     assert "ccess denied" in resp.text
     assert views.rows(f"select title from {SCHEMA}.x_public") == [["public"]]
+
+
+def test_denied_view_hides_only_the_named_view(views):
+    query = f"select title from {SCHEMA}.x_public"
+    assert views.read(query) == [["public"]]
+    ((role,),) = views.rows(f"select id from public.roles where name = 'reader' and schema_id=>name = '{SCHEMA}'")
+    views.insert("role_denied_user_views", role_id=role, user_view_schema_id=views.schema_id, user_view_name="test")
+    assert views.view_as("reader", f"{SCHEMA}.test").status_code == 403
+    anonymous = {"type": "anonymous", "query": query}
+    check(views.call_as("reader", "getUserView", anonymous, {}))
