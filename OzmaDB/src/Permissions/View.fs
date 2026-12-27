@@ -64,19 +64,12 @@ type private PermissionsApplier
         getDeleteRestriction entityRef
         |> Option.map (restrictionToDMLExpr entityRef newTableName)
 
-    let appendFromExpr (oldFrom: FromExpr option) (newFrom: FromExpr option) =
-        match newFrom with
-        | None -> oldFrom
-        | Some newFrom ->
-            match oldFrom with
-            | None -> Some newFrom
-            | Some oldFrom ->
-                Some
-                <| FJoin
-                    { Type = Cross
-                      A = oldFrom
-                      B = newFrom
-                      Condition = None }
+    let crossJoin (a: FromExpr) (b: FromExpr) =
+        FJoin
+            { Type = Cross
+              A = a
+              B = b
+              Condition = None }
 
     let rec applyToSelectTreeExpr: SelectTreeExpr -> SelectTreeExpr =
         function
@@ -275,6 +268,17 @@ type private PermissionsApplier
           OnConflict = Option.map applyToConflictExpr query.OnConflict
           Extra = query.Extra }
 
+    and applyDMLRestriction
+        (oldWhere: ValueExpr option)
+        (oldFrom: FromExpr option)
+        (restriction: DMLRestriction option)
+        : ValueExpr option * FromExpr option =
+        let oldWhere = Option.map applyToValueExpr oldWhere
+        let oldFrom = Option.map applyToFromExpr oldFrom
+        let newWhere = Option.map (fun restr -> restr.Where) restriction
+        let newFrom = Option.bind (fun restr -> restr.From) restriction
+        (Option.unionWith (curry VEAnd) oldWhere newWhere, Option.unionWith crossJoin oldFrom newFrom)
+
     and applyToUpdateExpr (query: UpdateExpr) : UpdateExpr =
         let newRestriction =
             match query.Table.Extra with
@@ -289,12 +293,7 @@ type private PermissionsApplier
             | :? UpdateFromInfo as tableInfo -> tableInfo.WhereWithoutSubentities
             | _ -> query.Where
 
-        let oldWhere = Option.map applyToValueExpr oldWhere
-        let newWhere = Option.map (fun restr -> restr.Where) newRestriction
-        let where = Option.unionWith (curry VEAnd) oldWhere newWhere
-
-        let from =
-            appendFromExpr (Option.map applyToFromExpr query.From) (Option.bind (fun r -> r.From) newRestriction)
+        let (where, from) = applyDMLRestriction oldWhere query.From newRestriction
 
         { CTEs = Option.map applyToCommonTableExprs query.CTEs
           Table = query.Table
@@ -318,12 +317,7 @@ type private PermissionsApplier
             | :? UpdateFromInfo as tableInfo -> tableInfo.WhereWithoutSubentities
             | _ -> query.Where
 
-        let oldWhere = Option.map applyToValueExpr oldWhere
-        let newWhere = Option.map (fun restr -> restr.Where) newRestriction
-        let where = Option.unionWith (curry VEAnd) oldWhere newWhere
-
-        let using =
-            appendFromExpr (Option.map applyToFromExpr query.Using) (Option.bind (fun r -> r.From) newRestriction)
+        let (where, using) = applyDMLRestriction oldWhere query.Using newRestriction
 
         { CTEs = Option.map applyToCommonTableExprs query.CTEs
           Table = query.Table

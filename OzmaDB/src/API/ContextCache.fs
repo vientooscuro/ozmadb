@@ -294,6 +294,9 @@ type ContextCacheParams =
 type ContextCacheStore(cacheParams: ContextCacheParams) =
     let preload = cacheParams.Preload.Preload
     let logger = cacheParams.LoggerFactory.CreateLogger<ContextCacheStore>()
+
+    let resolvePermissions = resolvePermissions logger (Map.keysSet preload.Schemas)
+
     // A miss here means recompiling the query from scratch, which is by far the most
     // expensive thing we can do per request, so keep the cache generous.
     // FIXME: move these to configuration, too much logic in this class.
@@ -1560,8 +1563,17 @@ for insert into
                         if not <| preloadPermissionsAreUnchanged sourcePermissions preload then
                             raise <| ContextException(GEMigration("Cannot modify preloaded permissions"))
 
+                        // Generated views come and go with the layout, so denies for them can stay unused.
+                        let canDenyUserView (ref: ResolvedUserViewRef) =
+                            match Map.tryFind ref.Schema sourceUserViews.Schemas with
+                            | Some { GeneratorScript = Some _ } -> true
+                            | _ -> Option.isSome (sourceUserViews.Find ref)
+
                         let permissions =
                             try
+                                if not forceAllowBroken then
+                                    checkDeniedUserViews canDenyUserView sourcePermissions
+
                                 resolvePermissions
                                     layout
                                     (userViews.Find >> Option.bind Result.getOption >> Option.isSome)

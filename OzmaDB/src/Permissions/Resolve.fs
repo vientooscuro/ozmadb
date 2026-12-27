@@ -1,6 +1,7 @@
 module OzmaDB.Permissions.Resolve
 
 open FSharpPlus
+open Microsoft.Extensions.Logging
 
 open OzmaDB.OzmaUtils
 open OzmaDB.Exception
@@ -99,12 +100,10 @@ let private unionFlatAllowedDatabases: FlatAllowedDatabase -> FlatAllowedDatabas
 let private unionFlatRoles (a: FlatRole) (b: FlatRole) : FlatRole =
     { Entities = unionFlatAllowedDatabases a.Entities b.Entities }
 
-// System schemas that must never be auto-granted by allow_all_entities.
-let private systemSchemas: Set<SchemaName> =
-    Set.ofList [ OzmaQLName "public"; OzmaQLName "funapp" ]
-
 type private RoleResolver
     (
+        logger: ILogger,
+        systemSchemas: Set<SchemaName>,
         layout: Layout,
         forceAllowBroken: bool,
         hasUserView: HasUserView,
@@ -113,12 +112,13 @@ type private RoleResolver
         allowAllInsert: bool,
         allowAllUpdate: bool,
         allowAllDelete: bool,
-        roleSchema: SchemaName
+        roleRef: ResolvedRoleRef
     ) =
 
     // Default SourceAllowedEntity used when allow_all_entities=true and no explicit record exists.
+    // There is no record to mark as broken either, so a problem with one entity must not break the whole role.
     let defaultAllowedEntity: SourceAllowedEntity =
-        { AllowBroken = false
+        { AllowBroken = true
           AllowAllFields = true
           Check =
             if allowAllInsert || allowAllUpdate then
@@ -130,6 +130,12 @@ type private RoleResolver
           Update = if allowAllUpdate then Some "true" else None
           Delete = if allowAllDelete then Some "true" else None
           Fields = Map.empty }
+
+    let isAutoEntity (ref: ResolvedEntityRef) (entity: ResolvedEntity) =
+        allowAllEntities
+        && not entity.IsHidden
+        && not (Set.contains ref.Schema systemSchemas)
+        && Option.isNone (allowedDb.FindEntity ref)
 
     let defaultCallbacks = resolveCallbacks layout
 
@@ -212,32 +218,6 @@ type private RoleResolver
 
         (field, used)
 
-    let resolveAllowAllField
-        (entityInsert: bool)
-        (entityUpdate: ResolvedOptimizedFieldExpr)
-        (entityCheck: ResolvedOptimizedFieldExpr)
-        (fieldRef: ResolvedFieldRef)
-        (entity: ResolvedEntity)
-        : AllowedField =
-        let field =
-            match Map.tryFind fieldRef.Name entity.ColumnFields with
-            | None -> raisef ResolvePermissionsException "Unknown field"
-            | Some f -> f
-
-        if Option.isSome field.InheritedFrom then
-            raisef ResolvePermissionsException "Cannot define restrictions on parent entity fields in children"
-
-        // Field-level insert/update/check mirror entity-level permissions.
-        // This ensures that a read-only entity (insert=false, update=OFEFalse) does not
-        // trigger check requirements just because allow_all_fields=true.
-        let fieldUpdate = if optimizedIsFalse entityUpdate then OFEFalse else OFETrue
-        let fieldCheck = if optimizedIsFalse entityCheck then OFEFalse else OFETrue
-
-        { Insert = entityInsert
-          Update = fieldUpdate
-          Select = OFETrue
-          Check = fieldCheck }
-
     let resolveSelfAllowedEntity
         (entityRef: ResolvedEntityRef)
         (entity: ResolvedEntity)
@@ -289,16 +269,19 @@ type private RoleResolver
         let fields =
             if allowedEntity.AllowAllFields then
                 // Blacklist mode: start with all entity fields allowed, then apply explicit overrides.
+                // Field-level insert/update/check mirror entity-level permissions.
+                // This ensures that a read-only entity (insert=false, update=OFEFalse) does not
+                // trigger check requirements just because allow_all_fields=true.
+                let allowAllField =
+                    { Insert = allowedEntity.Insert
+                      Update = if optimizedIsFalse update then OFEFalse else OFETrue
+                      Select = OFETrue
+                      Check = if optimizedIsFalse check then OFEFalse else OFETrue }
+
                 let allFields =
                     entity.ColumnFields
-                    |> Map.filter (fun name field -> Option.isNone field.InheritedFrom)
-                    |> Map.map (fun name _field ->
-                        let fieldRef = { Entity = entityRef; Name = name }
-
-                        try
-                            resolveAllowAllField allowedEntity.Insert update check fieldRef entity
-                        with e ->
-                            raisefWithInner ResolvePermissionsException e "In allowed field %O" name)
+                    |> Map.filter (fun _ field -> Option.isNone field.InheritedFrom)
+                    |> Map.map (fun _ _ -> allowAllField)
                 // Apply explicit overrides (blacklist entries) on top.
                 Map.fold (fun acc name (field, _) -> Map.add name field acc) allFields explicitFields
             else
@@ -313,20 +296,23 @@ type private RoleResolver
           Delete = Ok delete
           UsedDatabases = used }
 
-    let rec checkParentRowAccess (entity: ResolvedEntity) (check: AllowedEntity option -> unit) =
+    // Closest parent with its own rows, or `None` if there isn't one. Inner option is `None` when there is no access to the parent.
+    let rec findRowParent (entity: ResolvedEntity) : AllowedEntity option option =
         match entity.Parent with
-        | None -> ()
+        | None -> None
         | Some parent ->
             let parentEntity = layout.FindEntity parent |> Option.get
 
-            if not parentEntity.IsAbstract then
-                // It's impossible to have broken entity parent access.
-                let parentAllowed =
-                    Map.tryFind parent resolved |> Option.map (fun ent -> (Result.get ent).Allowed)
-
-                check parentAllowed
+            if parentEntity.IsAbstract then
+                findRowParent parentEntity
             else
-                checkParentRowAccess parentEntity check
+                Map.tryFind parent resolved
+                |> Option.bind Result.getOption
+                |> Option.map (fun ent -> ent.Allowed)
+                |> Some
+
+    let checkParentRowAccess (entity: ResolvedEntity) (check: AllowedEntity option -> unit) =
+        Option.iter check (findRowParent entity)
 
     let checkEntity (entity: ResolvedEntity) (allowedEntity: AllowedEntity) : AllowedEntity =
         let iterField (name: FieldName) (allowedField: AllowedField) =
@@ -439,6 +425,7 @@ type private RoleResolver
             | _ -> raisef ResolvePermissionsException "Undefined entity"
 
         let parentEntity = resolveParentEntity entity
+        resolveAutoParents entity
 
         let resolved = resolveSelfAllowedEntity entityRef entity parentEntity source
         let resolved = checkEntity entity resolved
@@ -487,6 +474,86 @@ type private RoleResolver
                 resolved <- Map.add entityRef ret resolved
                 ret
 
+    // Automatic parents affect only the row access checks. Restrictions are inherited just from the explicit parents,
+    // otherwise an explicit entity without `select` would no longer hide a child.
+    and resolveAutoParents (entity: ResolvedEntity) : unit =
+        match entity.Parent with
+        | None -> ()
+        | Some parentRef ->
+            let parentEntity = layout.FindEntity parentRef |> Option.get
+
+            if isAutoEntity parentRef parentEntity then
+                ignore <| resolveAutoEntity parentRef parentEntity
+            else if Option.isNone (allowedDb.FindEntity parentRef) then
+                resolveAutoParents parentEntity
+
+    and resolveAutoEntity (entityRef: ResolvedEntityRef) (entity: ResolvedEntity) : PossiblyBroken<HalfAllowedEntity> =
+        match Map.tryFind entityRef resolved with
+        | Some ret -> ret
+        | None ->
+            let ret =
+                try
+                    ignore <| resolveParentEntity entity
+                    resolveAutoParents entity
+                    let rowParent = findRowParent entity
+
+                    // Insert and delete can't be allowed when an explicit parent forbids them.
+                    let parentAllowsInsert =
+                        match rowParent with
+                        | None
+                        | Some(Some { Insert = Ok true }) -> true
+                        | _ -> false
+
+                    let parentAllowsDelete =
+                        match rowParent with
+                        | None -> true
+                        | Some(Some { Delete = Ok delete }) -> not (optimizedIsFalse delete)
+                        | _ -> false
+
+                    // Abstract entities can't be inserted themselves, but their fields are set by the children.
+                    let fields =
+                        if entity.IsAbstract && defaultAllowedEntity.Insert then
+                            let field: SourceAllowedField =
+                                { Insert = true
+                                  Select = defaultAllowedEntity.Select
+                                  Update = defaultAllowedEntity.Update
+                                  Check = defaultAllowedEntity.Check }
+
+                            entity.ColumnFields
+                            |> Map.filter (fun _ field -> Option.isNone field.InheritedFrom)
+                            |> Map.map (fun _ _ -> field)
+                        else
+                            Map.empty
+
+                    let source =
+                        { defaultAllowedEntity with
+                            Fields = fields
+                            Insert = defaultAllowedEntity.Insert && not entity.IsAbstract && parentAllowsInsert
+                            Delete =
+                                if parentAllowsDelete then
+                                    defaultAllowedEntity.Delete
+                                else
+                                    None }
+
+                    resolveAllowedEntity entityRef source
+                with
+                | :? ResolvePermissionsException
+                | :? ResolvePermissionsParentException as e -> Error { Error = e; AllowBroken = true }
+
+            let logBroken (e: exn) =
+                logger.LogWarning(e, "Role {role} has only limited access to entity {entity}", roleRef, entityRef)
+
+            match ret with
+            | Error err -> logBroken err.Error
+            | Ok { Allowed = allowed } ->
+                match allowed with
+                | { Insert = Error err }
+                | { Delete = Error err } -> logBroken err
+                | _ -> ()
+
+            resolved <- Map.add entityRef ret resolved
+            ret
+
     let resolveAllowedSchema
         (schemaName: SchemaName)
         (schema: ResolvedSchema)
@@ -520,35 +587,21 @@ type private RoleResolver
         if not allowAllEntities then
             { Schemas = explicitSchemas }
         else
-            // For each non-system schema in layout, resolve any entities not already explicitly listed.
+            // Explicit entities are resolved by now, so only automatic ones are left.
             let autoSchemas =
                 layout.Schemas
                 |> Map.toSeq
-                |> Seq.filter (fun (name, _) -> not (Set.contains name systemSchemas))
                 |> Seq.choose (fun (schemaName, layoutSchema) ->
-                    let explicitEntities =
-                        match Map.tryFind schemaName explicitSchemas with
-                        | None -> Map.empty
-                        | Some s -> s.Entities
+                    let resolveEntity (name: EntityName, entity: ResolvedEntity) =
+                        let entityRef = { Schema = schemaName; Name = name }
+
+                        if isAutoEntity entityRef entity then
+                            Some(name, resolveAutoEntity entityRef entity |> Result.map (fun r -> r.Allowed))
+                        else
+                            None
 
                     let autoEntities =
-                        layoutSchema.Entities
-                        |> Map.toSeq
-                        |> Seq.filter (fun (name, entity) ->
-                            not entity.IsHidden && not (Map.containsKey name explicitEntities))
-                        |> Seq.choose (fun (name, _entity) ->
-                            let entityRef = { Schema = schemaName; Name = name }
-
-                            try
-                                let resolved =
-                                    resolveAllowedEntity entityRef defaultAllowedEntity
-                                    |> Result.map (fun r -> r.Allowed)
-
-                                Some(name, resolved)
-                            with e ->
-                                // Skip entities that fail to resolve in auto mode.
-                                None)
-                        |> Map.ofSeq
+                        layoutSchema.Entities |> Map.toSeq |> Seq.choose resolveEntity |> Map.ofSeq
 
                     if Map.isEmpty autoEntities then
                         None
@@ -574,7 +627,14 @@ type private RoleResolver
     member this.Flattened = flattened
 
 type private Phase1Resolver
-    (layout: Layout, forceAllowBroken: bool, hasUserView: HasUserView, permissions: SourcePermissions) =
+    (
+        logger: ILogger,
+        systemSchemas: Set<SchemaName>,
+        layout: Layout,
+        forceAllowBroken: bool,
+        hasUserView: HasUserView,
+        permissions: SourcePermissions
+    ) =
     let mutable resolved: Map<ResolvedRoleRef, PossiblyBroken<ResolvedRole>> = Map.empty
 
     let rec resolveOneRole (stack: Set<ResolvedRoleRef>) (ref: ResolvedRoleRef) (role: SourceRole) : ResolvedRole =
@@ -595,11 +655,13 @@ type private Phase1Resolver
                 | Some s -> s
 
             match resolveRole newStack parentRef parentRole with
-            | Ok role -> role.Flattened
+            | Ok role -> role
             | Error e -> raisefWithInner ResolvePermissionsParentException e.Error "Error in parent %O" parentRef
 
         let resolver =
             RoleResolver(
+                logger,
+                systemSchemas,
                 layout,
                 forceAllowBroken,
                 hasUserView,
@@ -608,55 +670,32 @@ type private Phase1Resolver
                 role.AllowAllInsert,
                 role.AllowAllUpdate,
                 role.AllowAllDelete,
-                ref.Schema
+                ref
             )
 
-        let flattenedParents =
-            role.Parents
-            |> Set.toSeq
-            |> Seq.map resolveParent
-            |> Seq.fold unionFlatRoles emptyFlatRole
+        let parents = role.Parents |> Seq.map resolveParent |> Seq.toArray
 
         let resolvedDb = resolver.ResolveAllowedDatabase()
 
         let flattened =
             { Entities = Map.map (fun name roleEntity -> { Roles = Map.singleton ref roleEntity }) resolver.Flattened }
 
-        // Collect denied user views from all parents (union) plus this role's own.
-        let parentDeniedUserViews =
-            role.Parents
-            |> Set.toSeq
-            |> Seq.collect (fun parentRef ->
-                match Map.tryFind parentRef resolved with
-                | Some(Ok r) -> r.DeniedUserViews |> Set.toSeq
-                | _ -> Seq.empty)
-            |> Set.ofSeq
+        let ownRole =
+            { Parents = role.Parents
+              Permissions = resolvedDb
+              Flattened = flattened
+              DeniedUserViews = role.DeniedUserViews
+              PrivilegedActions = role.PrivilegedActions
+              PrivilegedTriggers = role.PrivilegedTriggers }
 
-        // Collect privileged actions/triggers from all parents (union) plus this role's own.
-        let parentPrivilegedActions =
-            role.Parents
-            |> Set.toSeq
-            |> Seq.collect (fun parentRef ->
-                match Map.tryFind parentRef resolved with
-                | Some(Ok r) -> r.PrivilegedActions |> Set.toSeq
-                | _ -> Seq.empty)
-            |> Set.ofSeq
+        let inheritFrom (role: ResolvedRole) (parent: ResolvedRole) =
+            { role with
+                Flattened = unionFlatRoles parent.Flattened role.Flattened
+                DeniedUserViews = Set.union parent.DeniedUserViews role.DeniedUserViews
+                PrivilegedActions = unionSourcePrivileges parent.PrivilegedActions role.PrivilegedActions
+                PrivilegedTriggers = unionSourcePrivileges parent.PrivilegedTriggers role.PrivilegedTriggers }
 
-        let parentPrivilegedTriggers =
-            role.Parents
-            |> Set.toSeq
-            |> Seq.collect (fun parentRef ->
-                match Map.tryFind parentRef resolved with
-                | Some(Ok r) -> r.PrivilegedTriggers |> Set.toSeq
-                | _ -> Seq.empty)
-            |> Set.ofSeq
-
-        { Parents = role.Parents
-          Permissions = resolvedDb
-          Flattened = unionFlatRoles flattenedParents flattened
-          DeniedUserViews = Set.union parentDeniedUserViews role.DeniedUserViews
-          PrivilegedActions = Set.union parentPrivilegedActions role.PrivilegedActions
-          PrivilegedTriggers = Set.union parentPrivilegedTriggers role.PrivilegedTriggers }
+        Array.fold inheritFrom ownRole parents
 
     and resolveRole
         (stack: Set<ResolvedRoleRef>)
@@ -700,11 +739,29 @@ type private Phase1Resolver
 
     member this.ResolvePermissions = resolvePermissions
 
+// `systemSchemas` are never covered by `allow_all_entities`.
 let resolvePermissions
+    (logger: ILogger)
+    (systemSchemas: Set<SchemaName>)
     (layout: Layout)
     (hasUserView: HasUserView)
     (forceAllowBroken: bool)
     (source: SourcePermissions)
     : Permissions =
-    let phase1 = Phase1Resolver(layout, forceAllowBroken, hasUserView, source)
+    let phase1 =
+        Phase1Resolver(logger, systemSchemas, layout, forceAllowBroken, hasUserView, source)
+
     phase1.ResolvePermissions()
+
+// Denied views are stored by name, so a mistake or a rename would silently make a view visible.
+let checkDeniedUserViews (hasUserView: HasUserView) (source: SourcePermissions) : unit =
+    for KeyValue(schemaName, schema) in source.Schemas do
+        for KeyValue(roleName, role) in schema.Roles do
+            for ref in role.DeniedUserViews do
+                if not <| hasUserView ref then
+                    raisef
+                        ResolvePermissionsException
+                        "Role %O.%O denies access to user view %O, which does not exist"
+                        schemaName
+                        roleName
+                        ref

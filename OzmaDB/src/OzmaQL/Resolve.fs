@@ -1400,7 +1400,7 @@ let replacePathInField
     { Ref =
         { Ref = sourceRef.Ref.Ref
           Path = newPath
-          AsRoot = ref.Ref.AsRoot }
+          AsRoot = sourceRef.Ref.AsRoot }
       Extra = newExtra }
 
 let replacePathInExpr (layout: ILayoutBits) (sourceRef: LinkedBoundFieldRef) (replaceLastPrefixArrow: bool) =
@@ -1906,12 +1906,6 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
             function
             | [] -> [ boundField ]
             | (ref :: refs) ->
-                if ref.AsRoot then
-                    if not resolveFlags.Privileged then
-                        raisef QueryResolveException "Cannot specify roles in non-privileged user views"
-
-                    isPrivileged <- true
-
                 match boundField.Field with
                 | RColumnField { FieldType = FTScalar(SFTReference(entityRef, opts)) } ->
                     let refKey =
@@ -1966,7 +1960,8 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
         (typeCtxs: TypeContextsMap)
         (f: LinkedFieldRef)
         : ReferenceInfo * LinkedBoundFieldRef =
-        if f.AsRoot then
+        // Check the whole path here, because arrows are resolved in several different ways below.
+        if f.AsRoot || Array.exists (fun (arrow: PathArrow) -> arrow.AsRoot) f.Path then
             if not resolveFlags.Privileged then
                 raisef QueryResolveException "Cannot specify roles in non-privileged user views"
 
