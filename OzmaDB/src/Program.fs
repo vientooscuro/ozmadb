@@ -49,6 +49,7 @@ open OzmaDB.Operations.Preload
 open OzmaDB.API.InstancesCache
 open OzmaDB.API.JavaScript
 open OzmaDB.EventLogger
+open OzmaDB.InstanceWorker
 open OzmaDB.TimeTriggersWorker
 open OzmaDB.Outbox.HTTP
 open OzmaDB.OutboxWorker
@@ -458,6 +459,14 @@ let private getOutboundHttpPolicy (ozmadbSection: IConfigurationSection) : Outbo
           MaxResponseBytes = section.GetValue("MaxResponseBytes", defaults.MaxResponseBytes)
           UserAgent = section.GetValue("UserAgent", defaults.UserAgent) }
 
+let private getInstanceWorkerSettings (section: IConfigurationSection) : InstanceWorkerSettings =
+    let defaults = defaultInstanceWorkerSettings
+
+    { PollDelayMs = section.GetValue("PollDelayMs", defaults.PollDelayMs)
+      MaxIdlePollDelayMs = section.GetValue("MaxIdlePollDelayMs", defaults.MaxIdlePollDelayMs)
+      MaxBatchPerConnection = section.GetValue("MaxBatchPerConnection", defaults.MaxBatchPerConnection)
+      MaxParallelInstances = section.GetValue("MaxParallelInstances", defaults.MaxParallelInstances) }
+
 let private setupInstancesCache (webAppBuilder: WebApplicationBuilder) =
     let configPath = webAppBuilder.Configuration.["ConfigPath"]
     let ozmadbSection = webAppBuilder.Configuration.GetSection("OzmaDB")
@@ -512,18 +521,14 @@ let private setupOutboxWorker (webAppBuilder: WebApplicationBuilder) =
     let services = webAppBuilder.Services
 
     let policy = getOutboundHttpPolicy ozmadbSection
-
-    let settings =
-        { PollDelayMs = outboxWorkerSection.GetValue("PollDelayMs", defaultOutboxWorkerSettings.PollDelayMs)
-          MaxBatchPerConnection =
-            outboxWorkerSection.GetValue("MaxBatchPerConnection", defaultOutboxWorkerSettings.MaxBatchPerConnection) }
+    let settings = getInstanceWorkerSettings outboxWorkerSection
 
     ignore
     <| services.AddHostedService(fun sp ->
         let loggerFactory = sp.GetRequiredService<ILoggerFactory>()
         let instancesCache = sp.GetRequiredService<InstancesCacheStore>()
-        let instancesSource = sp.GetRequiredService<IInstancesSource>()
-        new OutboxWorker(loggerFactory, instancesCache, instancesSource, policy, settings))
+        let discovery = sp.GetRequiredService<InstanceDiscovery>()
+        new OutboxWorker(loggerFactory, instancesCache, discovery, policy, settings))
 
 let private setupTimeTriggersWorker (webAppBuilder: WebApplicationBuilder) =
     let workerSection =
@@ -534,14 +539,16 @@ let private setupTimeTriggersWorker (webAppBuilder: WebApplicationBuilder) =
     let services = webAppBuilder.Services
 
     let settings =
-        { MaxRunTime = workerSection.GetValue("MaxRunTime", defaultTimeTriggersWorkerSettings.MaxRunTime) }
+        { MaxRunTime = workerSection.GetValue("MaxRunTime", defaultTimeTriggersWorkerSettings.MaxRunTime)
+          MaxAttempts = workerSection.GetValue("MaxAttempts", defaultTimeTriggersWorkerSettings.MaxAttempts)
+          Worker = getInstanceWorkerSettings workerSection }
 
     ignore
     <| services.AddHostedService(fun sp ->
         let loggerFactory = sp.GetRequiredService<ILoggerFactory>()
         let instancesCache = sp.GetRequiredService<InstancesCacheStore>()
-        let instancesSource = sp.GetRequiredService<IInstancesSource>()
-        new TimeTriggersWorker(loggerFactory, instancesCache, instancesSource, settings))
+        let discovery = sp.GetRequiredService<InstanceDiscovery>()
+        new TimeTriggersWorker(loggerFactory, instancesCache, discovery, settings))
 
 let private setupInstancesSource (webAppBuilder: WebApplicationBuilder) =
     let ozmadbSection = webAppBuilder.Configuration.GetSection("OzmaDB")
@@ -602,6 +609,7 @@ let private setupInstancesSource (webAppBuilder: WebApplicationBuilder) =
         | source -> failwithf "Invalid instancesSource: %s" source
 
     ignore <| services.AddSingleton<IInstancesSource>(getInstancesSource)
+    ignore <| services.AddSingleton<InstanceDiscovery>()
 
 let private setupHttpUtils (webAppBuilder: WebApplicationBuilder) =
     let ozmadbSection = webAppBuilder.Configuration.GetSection("OzmaDB")
