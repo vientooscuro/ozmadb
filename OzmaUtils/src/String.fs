@@ -38,7 +38,13 @@ type StringComparable<'a>(inner: 'a) =
 [<RequireQualifiedAccess>]
 module String =
     let truncate (len: int) (s: string) =
-        if String.length s <= len then s else s.Substring(0, len)
+        if String.length s <= len then
+            s
+        elif len > 0 && Char.IsHighSurrogate s.[len - 1] then
+            // Half of a surrogate pair can't be encoded in UTF-8.
+            s.Substring(0, len - 1)
+        else
+            s.Substring(0, len)
 
     let concatWithWhitespaces (strs: seq<string>) : string =
         let filterEmpty =

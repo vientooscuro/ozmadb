@@ -431,9 +431,7 @@ let private setupEventLogger (webAppBuilder: WebApplicationBuilder) =
 
         let settings =
             { QueueCapacity = eventLoggerSection.GetValue("QueueCapacity", defaultEventLoggerSettings.QueueCapacity)
-              MaxFieldLength = eventLoggerSection.GetValue("MaxFieldLength", defaultEventLoggerSettings.MaxFieldLength)
-              WriteEventSampleRate =
-                eventLoggerSection.GetValue("WriteEventSampleRate", defaultEventLoggerSettings.WriteEventSampleRate) }
+              MaxFieldLength = eventLoggerSection.GetValue("MaxFieldLength", defaultEventLoggerSettings.MaxFieldLength) }
 
         new EventLogger(logFactory, settings)
     // https://stackoverflow.com/a/59089881
