@@ -2170,26 +2170,6 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
 
         (refInfo, newRef)
 
-    let resolveLimitFieldExpr (expr: ParsedFieldExpr) : ResolvedFieldExpr =
-        let resolveRef: LinkedFieldRef -> LinkedBoundFieldRef =
-            function
-            | { Ref = VRArgument name; Path = [||] } as ref ->
-                let argInfo = getArgument name
-                { Ref = ref; Extra = ObjectMap.empty }
-            | ref -> raisef QueryResolveException "Invalid reference in LIMIT or OFFSET: %O" ref
-
-        let voidSubEntity field subEntity =
-            raisef QueryResolveException "Forbidden type assertion in LIMIT or OFFSET"
-
-        let mapper =
-            { onlyFieldExprMapper resolveRef with
-                SubEntity = voidSubEntity }
-
-        try
-            mapFieldExpr mapper expr
-        with :? UnexpectedExprException as e ->
-            raisefWithInner QueryResolveException e ""
-
     let resolveMyEntityRef = resolveEntityRef callbacks.HomeSchema
     let resolveMyFieldType = resolveFieldType layout callbacks.HomeSchema false
 
@@ -2235,6 +2215,30 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                 raisef QueryResolveException "Function %O is not allowed in non-privileged queries" name
 
             isPrivileged <- true
+
+    let resolveLimitFieldExpr (expr: ParsedFieldExpr) : ResolvedFieldExpr =
+        let resolveRef: LinkedFieldRef -> LinkedBoundFieldRef =
+            function
+            | { Ref = VRArgument name; Path = [||] } as ref ->
+                let argInfo = getArgument name
+                { Ref = ref; Extra = ObjectMap.empty }
+            | ref -> raisef QueryResolveException "Invalid reference in LIMIT or OFFSET: %O" ref
+
+        let voidSubEntity field subEntity =
+            raisef QueryResolveException "Forbidden type assertion in LIMIT or OFFSET"
+
+        let mapper =
+            { onlyFieldExprMapper resolveRef with
+                SubEntity = voidSubEntity
+                Function =
+                    fun name ->
+                        checkFunctionAllowed name
+                        name }
+
+        try
+            mapFieldExpr mapper expr
+        with :? UnexpectedExprException as e ->
+            raisefWithInner QueryResolveException e ""
 
     let rec tryInferResolvedFieldExprType (expr: ResolvedFieldExpr) : ResolvedFieldType option =
         match expr with

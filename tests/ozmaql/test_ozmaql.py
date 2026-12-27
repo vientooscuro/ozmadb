@@ -168,12 +168,24 @@ def test_dangerous_families_are_never_callable(client):
         "select pg_advisory_lock(1) over () as x",
         "select 1 as x, @y = set_config('a.b', 'c', false)",
         "{ $a string null @{ hint = set_config('a.b', 'c', false) } }: select 1 as x",
+        "select name from public.schemas limit length(query_to_xml('select 1', true, false, '')::string)",
+        "select name from public.schemas offset length(pg_read_file('PG_VERSION'))",
     ],
 )
 def test_dangerous_functions_in_any_position(client, query):
     resp = run_action(client, "read", query=query)
     assert resp.status_code != 200
     assert "is not allowed" in resp.text and "non-privileged" not in resp.text
+
+
+@pytest.mark.parametrize("clause", ["limit", "offset"])
+def test_limit_checks_functions(client, clause):
+    query = f"select name from public.schemas {clause} length(current_setting('server_version'))"
+    resp = post_view(client, query)
+    assert resp.status_code == 422
+    assert "not allowed in non-privileged queries" in resp.text
+    check(run_action(client, "read", query=query))
+    check(post_view(client, f"select name from public.schemas {clause} length('ab') + 1"))
 
 
 def test_registered_function_does_not_unlock_dangerous_one(client):

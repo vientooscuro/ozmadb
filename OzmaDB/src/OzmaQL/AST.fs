@@ -1503,7 +1503,9 @@ type FieldExprMapper<'e1, 'f1, 'e2, 'f2>
       EntityReference: 'e1 -> 'e2
       Query: SelectExpr<'e1, 'f1> -> SelectExpr<'e2, 'f2>
       PreAggregate: AggExpr<'e1, 'f1> -> AggExpr<'e1, 'f1>
-      SubEntity: SubEntityContext -> 'f2 -> SubEntityRef -> SubEntityRef }
+      SubEntity: SubEntityContext -> 'f2 -> SubEntityRef -> SubEntityRef
+      // Name of a function or a window function.
+      Function: FunctionName -> FunctionName }
 
 let idFieldExprMapper: FieldExprMapper<'a, 'b, 'a, 'b> =
     { Value = id
@@ -1511,7 +1513,8 @@ let idFieldExprMapper: FieldExprMapper<'a, 'b, 'a, 'b> =
       EntityReference = id
       Query = id
       PreAggregate = id
-      SubEntity = fun _ _ r -> r }
+      SubEntity = fun _ _ r -> r
+      Function = id }
 
 let queryFieldExprMapper (fieldFunc: 'f1 -> 'f2) (queryFunc: SelectExpr<'e, 'f1> -> SelectExpr<'e, 'f2>) =
     { Value = id
@@ -1519,7 +1522,8 @@ let queryFieldExprMapper (fieldFunc: 'f1 -> 'f2) (queryFunc: SelectExpr<'e, 'f1>
       EntityReference = id
       Query = queryFunc
       PreAggregate = id
-      SubEntity = fun _ _ r -> r }
+      SubEntity = fun _ _ r -> r
+      Function = id }
 
 let onlyFieldExprMapper (fieldFunc: 'f1 -> 'f2) =
     { Value = id
@@ -1527,7 +1531,8 @@ let onlyFieldExprMapper (fieldFunc: 'f1 -> 'f2) =
       EntityReference = id
       Query = fun query -> raisef UnexpectedExprException "Unexpected subquery in expression"
       PreAggregate = fun agg -> raisef UnexpectedExprException "Unexpected aggregate in expression"
-      SubEntity = fun _ _ r -> r }
+      SubEntity = fun _ _ r -> r
+      Function = id }
 
 let mapOrderColumn
     (func: FieldExpr<'e1, 'f1> -> FieldExpr<'e2, 'f2>)
@@ -1611,9 +1616,9 @@ let rec mapFieldExpr (mapper: FieldExprMapper<'e1, 'f1, 'e2, 'f2>) : FieldExpr<'
             FEMatch(traverse expr, Array.map (fun (cond, e) -> (traverse cond, traverse e)) es, Option.map traverse els)
         | FEJsonArray vals -> FEJsonArray(Array.map traverse vals)
         | FEJsonObject obj -> FEJsonObject(Map.map (fun name -> traverse) obj)
-        | FEFunc(name, args) -> FEFunc(name, Array.map traverse args)
+        | FEFunc(name, args) -> FEFunc(mapper.Function name, Array.map traverse args)
         | FEWindowFunc(name, args, window) ->
-            FEWindowFunc(name, Array.map traverse args, mapWindowClause traverse window)
+            FEWindowFunc(mapper.Function name, Array.map traverse args, mapWindowClause traverse window)
         | FEAggFunc(name, args, filter) ->
             FEAggFunc(name, mapAggExpr traverse (mapper.PreAggregate args), Option.map traverse filter)
         | FESubquery query -> FESubquery(mapper.Query query)
