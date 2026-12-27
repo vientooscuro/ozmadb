@@ -270,8 +270,12 @@ let filterUserMeta (preload: Preload) (meta: SQL.DatabaseMeta) =
       Extensions = meta.Extensions }
     : SQL.DatabaseMeta
 
-let buildFullLayoutMeta (layout: Layout) (subLayout: Layout) : LayoutAssertions * SQL.DatabaseMeta =
-    let meta1 = buildLayoutMeta layout subLayout
+let buildFullLayoutMeta
+    (mainFieldSearchIndexes: bool)
+    (layout: Layout)
+    (subLayout: Layout)
+    : LayoutAssertions * SQL.DatabaseMeta =
+    let meta1 = buildLayoutMeta mainFieldSearchIndexes layout subLayout
     let assertions = buildAssertions layout subLayout
     let meta2 = buildAssertionsMeta layout assertions
     let meta = SQL.unionDatabaseMeta meta1 meta2
@@ -699,6 +703,7 @@ let private migrateDeniedUserViews (conn: DatabaseTransaction) (cancellationToke
 let initialMigratePreload
     (logger: ILogger)
     (allowAutoMark: bool)
+    (mainFieldSearchIndexes: bool)
     (preload: Preload)
     (conn: DatabaseTransaction)
     (cancellationToken: CancellationToken)
@@ -707,7 +712,10 @@ let initialMigratePreload
         logger.LogInformation("Migrating system entities to the current version")
         let sourcePreloadLayout = preloadLayout preload
         let preloadLayout = resolveLayout false sourcePreloadLayout
-        let (_, newSystemMeta) = buildFullLayoutMeta preloadLayout preloadLayout
+
+        let (_, newSystemMeta) =
+            buildFullLayoutMeta mainFieldSearchIndexes preloadLayout preloadLayout
+
         do! migrateDeniedUserViews conn cancellationToken
         let! currentMeta = buildDatabaseMeta conn cancellationToken |> Task.map correlateDatabaseMeta
         let currentSystemMeta = filterPreloadedMeta preload currentMeta
@@ -828,7 +836,7 @@ let initialMigratePreload
         let userLayout =
             filterLayout (fun name -> not <| Map.containsKey name preloadLayout.Schemas) layout
 
-        let (_, newUserMeta) = buildFullLayoutMeta layout userLayout
+        let (_, newUserMeta) = buildFullLayoutMeta mainFieldSearchIndexes layout userLayout
 
         let currentUserMeta =
             { filterUserMeta preload currentMeta with
