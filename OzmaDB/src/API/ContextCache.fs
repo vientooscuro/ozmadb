@@ -119,10 +119,6 @@ let private versionField = "StateVersion"
 // Capacity of the anonymous user view / command caches.
 let private anonymousCacheCapacity = 1024
 
-// How long we trust a previously read state version before checking the database again.
-// Verifying it costs a separate transaction and a round trip on every single request, while
-// migrations are rare and `GetCache` already tolerates racing with them.
-let private versionCheckInterval = TimeSpan.FromMilliseconds 500.0
 let private fallbackVersion = 0
 let private migrationLockNumber = 0
 let private migrationLockParams = Map.singleton 0 (SQL.VInt migrationLockNumber)
@@ -177,6 +173,9 @@ type ContextCacheParams =
       AllowAutoMark: bool
       Preload: HashedPreload
       ConnectionString: string
+      // How long to trust a previously read state version before checking the database again. Verifying it
+      // costs a separate transaction and a round trip on every request; zero disables the trust.
+      VersionCheckInterval: TimeSpan
       EventLogger: EventLogger
       JSHostSettings: JSHostSettings }
 
@@ -949,17 +948,9 @@ for insert into
         }
 
     let mutable cachedState: CachedState option = None
-    // Stopwatch timestamp of the last time the state version was actually read from the database.
+    // Stopwatch timestamp taken right before `cachedState` was last confirmed to be current.
     let mutable lastVersionCheck = 0L
 
-    let openConnection (cancellationToken: CancellationToken) : Task<DatabaseConnection> =
-        task {
-            let connection =
-                new DatabaseConnection(cacheParams.LoggerFactory, cacheParams.ConnectionString)
-
-            do! connection.OpenAsync cancellationToken
-            return connection
-        }
     // Used to detect simultaneous migrations.
     let cachedStateLock = new SemaphoreSlim 1
 
@@ -988,16 +979,7 @@ for insert into
 
     let rec getCachedState (cancellationToken: CancellationToken) : Task<DatabaseConnection * CachedState> =
         task {
-            match cachedState with
-            | Some oldState when Stopwatch.GetElapsedTime lastVersionCheck < versionCheckInterval ->
-                // The version was checked recently enough; skip the extra transaction entirely.
-                let! connection = openConnection cancellationToken
-                return (connection, oldState)
-            | _ -> return! getCachedStateChecked cancellationToken
-        }
-
-    and getCachedStateChecked (cancellationToken: CancellationToken) : Task<DatabaseConnection * CachedState> =
-        task {
+            let checkedAt = Stopwatch.GetTimestamp()
             let! (transaction, ret) = openAndGetCurrentVersion cancellationToken
 
             match (cachedState, ret) with
@@ -1036,7 +1018,7 @@ for insert into
 
                     return! getCachedState cancellationToken
                 else
-                    lastVersionCheck <- Stopwatch.GetTimestamp()
+                    lastVersionCheck <- checkedAt
                     do! (transaction :> IAsyncDisposable).DisposeAsync()
                     return (transaction.Connection, oldState)
             | (_, None)
@@ -1057,6 +1039,47 @@ for insert into
                 return! getCachedState cancellationToken
         }
 
+    let readTransactionInfo (transaction: DatabaseTransaction) (cancellationToken: CancellationToken) =
+        task {
+            let! systemInfo =
+                transaction.Connection.Query.ExecuteRowValuesQuery
+                    "SELECT transaction_timestamp(), txid_current()"
+                    Map.empty
+                    cancellationToken
+
+            match systemInfo with
+            | Some [| (tsName, tsTyp, SQL.VDateTime ts); (idName, idTyp, SQL.VBigInt txid) |] ->
+                return (transaction, ts, int txid)
+            | _ -> return failwith "Impossible"
+        }
+
+    // Also runs the first statement of the transaction, which takes its snapshot.
+    let openStateTransaction (cancellationToken: CancellationToken) =
+        task {
+            match cachedState with
+            | Some oldState when Stopwatch.GetElapsedTime lastVersionCheck < cacheParams.VersionCheckInterval ->
+                let! (transaction, transactionTime, transactionId) =
+                    openAndCheckTransaction
+                        cacheParams.LoggerFactory
+                        cacheParams.ConnectionString
+                        IsolationLevel.Serializable
+                        cancellationToken
+                        (fun transaction -> readTransactionInfo transaction cancellationToken)
+
+                return (oldState, transaction, transactionTime, transactionId)
+            | _ ->
+                let! (connection, oldState) = getCachedState cancellationToken
+                let! transaction = DatabaseTransaction.Begin(connection)
+
+                try
+                    let! (_, transactionTime, transactionId) = readTransactionInfo transaction cancellationToken
+                    return (oldState, transaction, transactionTime, transactionId)
+                with e ->
+                    do! (transaction :> IAsyncDisposable).DisposeAsync()
+                    do! (connection :> IAsyncDisposable).DisposeAsync()
+                    return reraise' e
+        }
+
     member this.LoggerFactory = cacheParams.LoggerFactory
     member this.Preload = preload
     member this.EventLogger = cacheParams.EventLogger
@@ -1070,13 +1093,12 @@ for insert into
 
     member this.GetCache(initialCancellationToken: CancellationToken) =
         task {
-            // We get the cached state in a separate transaction to minimize locking.
-            // This can lead to races with database migrations, but it should only lead to
-            // rare errors and no permission issues.
-            let! (connection, oldState) =
-                OzmaDB.Metrics.measureStageTask "state" (fun () -> getCachedState initialCancellationToken)
-
-            let! transaction = DatabaseTransaction.Begin(connection)
+            // We get the cached state in a separate transaction to minimize locking, and trust it for
+            // `VersionCheckInterval`. A migration committed by another replica is therefore noticed by requests
+            // that start at most this much later; until then they can fail on a changed layout and still use the
+            // old permissions. With a zero interval only the gap between the check and `BEGIN` remains.
+            let! (oldState, transaction, transactionTime, transactionId) =
+                OzmaDB.Metrics.measureStageTask "state" (fun () -> openStateTransaction initialCancellationToken)
 
             try
                 let mutable isDisposed = false
@@ -1671,17 +1693,6 @@ for insert into
                          // To set the API.
                          ignore <| jsEngine.Force()
                          oldState.Context.TriggerScripts.GetValue runtime.Value)
-
-                let! systemInfo =
-                    transaction.Connection.Query.ExecuteRowValuesQuery
-                        "SELECT transaction_timestamp(), txid_current()"
-                        Map.empty
-                        cancellationToken
-
-                let (transactionTime, transactionId) =
-                    match systemInfo with
-                    | Some [| (tsName, tsTyp, SQL.VDateTime ts); (idName, idTyp, SQL.VBigInt txid) |] -> (ts, int txid)
-                    | _ -> failwith "Impossible"
 
                 return
                     { new IContext with

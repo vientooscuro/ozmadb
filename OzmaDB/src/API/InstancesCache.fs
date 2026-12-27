@@ -15,6 +15,7 @@ type InstancesCacheParams =
     { LoggerFactory: ILoggerFactory
       Preload: Preload
       AllowAutoMark: bool
+      VersionCheckInterval: TimeSpan
       EventLogger: EventLogger
       JSHostSettings: JSHostSettings }
 
@@ -37,6 +38,7 @@ type InstancesCacheStore(cacheParams: InstancesCacheParams) =
         let cacheParams =
             { ConnectionString = connectionString
               AllowAutoMark = cacheParams.AllowAutoMark
+              VersionCheckInterval = cacheParams.VersionCheckInterval
               LoggerFactory = cacheParams.LoggerFactory
               Preload = hashedPreload
               EventLogger = cacheParams.EventLogger

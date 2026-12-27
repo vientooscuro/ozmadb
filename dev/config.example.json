@@ -11,6 +11,10 @@
     "allowAutoMark": true,
     // "preload": "path/to/preload.json",
     // "redis": "redis-host:6379,password=password",
+    // How long to trust the cached layout, permissions and user views before checking whether another replica
+    // has changed them. Requests that start within this time after a migration on another replica can still use
+    // the old state, including revoked permissions. 0 checks the version on every request.
+    "versionCheckIntervalMs": 500,
     "instancesSource": "static",
     "instance": {
       "host": "localhost",
