@@ -35,6 +35,18 @@ let private isDuplicateDdlError (e: exn) =
         | _ -> false
     | _ -> false
 
+// Timeouts, cancellations and conflicts. The statement itself may be fine, so it makes no sense to run it again later.
+let private isInterruption (e: exn) =
+    match e with
+    | :? QueryExecutionException as qe ->
+        match qe.InnerException with
+        | :? PostgresException as pe ->
+            pe.SqlState = "55P03" // lock_not_available
+            || pe.SqlState.StartsWith "40" // transaction_rollback
+            || pe.SqlState.StartsWith "57" // operator_intervention
+        | _ -> true
+    | _ -> true
+
 // DDL has to be idempotent, like `create or replace function`: it is executed on every migration.
 type UserDefinedStatement =
     { Kind: string
@@ -154,6 +166,16 @@ let private applyStatements
             ()
     }
 
+let private raiseStatementError (statement: UserDefinedStatement) (e: exn) =
+    raisefWithInner
+        Exception
+        e
+        "Failed to apply user %s %s.%s%s"
+        statement.Kind
+        statement.Schema
+        statement.Name
+        statement.Signature
+
 // Duplicates were already reported before the migration.
 let applyUserDefinedDDL
     (transaction: DatabaseTransaction)
@@ -163,14 +185,7 @@ let applyUserDefinedDDL
     applyStatements transaction ddl cancellationToken
     <| fun statement e ->
         if not (isDuplicateDdlError e) then
-            raisefWithInner
-                Exception
-                e
-                "Failed to apply user %s %s.%s%s"
-                statement.Kind
-                statement.Schema
-                statement.Name
-                statement.Signature
+            raiseStatementError statement e
 
 // Applies what is possible before the migration. The rest may depend on entities it creates.
 let tryApplyUserDefinedDDL
@@ -189,6 +204,8 @@ let tryApplyUserDefinedDDL
                 statement.Name,
                 statement.Signature
             )
+        else if isInterruption e then
+            raiseStatementError statement e
         else
             logger.LogInformation(
                 e,

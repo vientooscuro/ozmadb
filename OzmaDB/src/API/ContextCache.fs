@@ -1098,7 +1098,16 @@ for insert into
 
                             // Apply user-defined DDL prelude before migration so dependent schema operations can succeed.
                             // It may itself depend on the migration, so failures only matter after it.
-                            do! tryApplyUserDefinedDDL logger transaction userDefinedDDL cancellationToken
+                            try
+                                do! tryApplyUserDefinedDDL logger transaction userDefinedDDL cancellationToken
+                            with e ->
+                                raise
+                                <| ContextException(
+                                    GEMigration(
+                                        "Failed to apply user-defined DDL (pre-migration): " + fullUserMessage e
+                                    ),
+                                    e
+                                )
 
                             // Actually migrate.
                             let (newAssertions, wantedLayoutMeta) =
