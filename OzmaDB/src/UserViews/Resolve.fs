@@ -86,7 +86,11 @@ type private Phase1Resolver
             with :? QueryResolveException as e ->
                 raisefWithInner UserViewResolveException e "Resolve error"
 
-        let compiled = compileViewExpr layout defaultAttrs resolved
+        let compiled =
+            try
+                compileViewExpr layout defaultAttrs resolved
+            with :? QueryCompileException as e ->
+                raisefWithInner UserViewResolveException e "Compile error"
 
         { Resolved = resolved
           Compiled = compiled

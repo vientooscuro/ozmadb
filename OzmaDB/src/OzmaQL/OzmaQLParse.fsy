@@ -142,7 +142,12 @@ let private makeFunc (name : OzmaQLName) (exprs : ParsedFieldExpr array) (filter
         FEAggFunc (name, AEAll(exprs, [||]), filter)
     else
         match filter with
-        | None -> FEFunc (name, exprs)
+        | None ->
+            match Map.tryFind name globalArgumentFunctions with
+            | None -> FEFunc (name, exprs)
+            | Some argName when Array.isEmpty exprs ->
+                FERef { Ref = VRArgument (PGlobal argName); Path = [||]; AsRoot = false }
+            | Some _ -> failwithf "%O() expects no arguments" name
         | Some _ -> failwithf "FILTER clause is only supported for aggregate functions %O" name
 
 let private makeExtractFunc (name : OzmaQLName) (part : string) (expr : ParsedFieldExpr) : ParsedFieldExpr =

@@ -2201,10 +2201,6 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
 
         relaxEntityRef fullRef
 
-    let requestLinesNumberFunction = OzmaQLName "request_lines_number"
-    let currentThemeFunction = OzmaQLName "current_theme"
-    let nowFunction = OzmaQLName "now"
-
     let resolveFieldValue: FieldValue -> FieldValue =
         function
         | FUserViewRef ref -> FUserViewRef(resolveUserViewRef ref)
@@ -2225,8 +2221,6 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
 
         let isUnprivileged =
             name = requestLinesNumberFunction
-            || name = currentThemeFunction
-            || name = nowFunction
             || Set.contains name syntaxFunctions
             || Map.containsKey name allowedTableFunctions
             || Map.containsKey name allowedAggregateFunctions
@@ -2253,10 +2247,6 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
         | FEFunc(name, args) ->
             if name = requestLinesNumberFunction && Array.isEmpty args then
                 Some(FTScalar SFTInt)
-            else if name = currentThemeFunction && Array.isEmpty args then
-                Some(FTScalar SFTString)
-            else if name = nowFunction && Array.isEmpty args then
-                Some(FTScalar SFTDateTime)
             else
                 let sqlName = SQL.SQLName <| string name
 
@@ -2968,7 +2958,11 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                 checkFunctionAllowed name
                 let newArgs = Array.map (traverse outerTypeCtxs >> snd) args
 
-                if name = currentThemeFunction || name = nowFunction then
+                // Known only after the query is run, so it is never constant.
+                if name = requestLinesNumberFunction then
+                    if ctx.NoArguments then
+                        raisef QueryResolveException "%O() is not allowed here" name
+
                     exprInfo <-
                         { exprInfo with
                             Flags =

@@ -2260,6 +2260,14 @@ let globalArgumentTypes: Map<ArgumentName, ResolvedArgument> =
 
 let globalArgumentsMap = globalArgumentTypes |> Map.mapKeys PGlobal
 
+let requestLinesNumberFunction: FunctionName = OzmaQLName "request_lines_number"
+
+// Functions without arguments that are replaced with global arguments when parsing.
+let globalArgumentFunctions: Map<FunctionName, ArgumentName> =
+    Map.ofList
+        [ (OzmaQLName "now", OzmaQLName "transaction_time")
+          (OzmaQLName "current_theme", OzmaQLName "theme") ]
+
 let allowedAggregateFunctions: Map<FunctionName, SQL.FunctionName> =
     Map.ofList
         [ // Generic

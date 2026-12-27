@@ -22,10 +22,6 @@ let private optionTypeToString: ResolvedFieldType option -> string =
     | Some t -> string t
     | None -> "<unknown>"
 
-let private requestLinesNumberFunction = OzmaQLName "request_lines_number"
-let private currentThemeFunction = OzmaQLName "current_theme"
-let private nowFunction = OzmaQLName "now"
-
 type FunctionRepr =
     | FRFunction of SQL.SQLName
     | FRSpecial of SQL.SpecialFunction
@@ -122,23 +118,10 @@ let private checkFunc
     : ResolvedFieldType option =
     try
         if name = requestLinesNumberFunction then
-            let argsArr = args |> Seq.toArray
-
-            match argsArr with
-            | [||] -> Some <| FTScalar SFTInt
-            | _ -> raisef ViewTypecheckException "request_lines_number() expects no arguments"
-        else if name = currentThemeFunction then
-            let argsArr = args |> Seq.toArray
-
-            match argsArr with
-            | [||] -> Some <| FTScalar SFTString
-            | _ -> raisef ViewTypecheckException "current_theme() expects no arguments"
-        else if name = nowFunction then
-            let argsArr = args |> Seq.toArray
-
-            match argsArr with
-            | [||] -> Some <| FTScalar SFTDateTime
-            | _ -> raisef ViewTypecheckException "now() expects no arguments"
+            if Seq.isEmpty args then
+                Some <| FTScalar SFTInt
+            else
+                raisef ViewTypecheckException "request_lines_number() expects no arguments"
         else
             match Map.tryFind name allowedFunctions with
             | Some(FRFunction name) ->
