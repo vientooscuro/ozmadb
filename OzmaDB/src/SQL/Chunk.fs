@@ -1,6 +1,9 @@
 module OzmaDB.SQL.Chunk
 
+open System.Collections.Generic
+
 open OzmaDB.SQL.AST
+open OzmaDB.SQL.Typecheck
 
 type QueryChunk =
     { Offset: ValueExpr option
@@ -48,6 +51,76 @@ let private applyToOrderLimit (chunk: QueryChunk) (orderLimit: OrderLimitClause)
         Offset = offsetExpr
         Limit = limitExpr }
 
+// Windows and aggregates see all rows of the select, and set-returning functions can't be used in WHERE.
+let private isRowExpr (expr: ValueExpr) =
+    let mutable isRow = true
+
+    iterValueExpr
+        { idValueExprIter with
+            Visit =
+                function
+                | VEWindowFunc _
+                | VEAggFunc _ -> isRow <- false
+                | VEFunc(name, _) when name = SQLName "generate_series" || not (Map.containsKey name sqlKnownFunctions) ->
+                    isRow <- false
+                | _ -> () }
+        expr
+
+    isRow
+
+// Moves the condition inside of a select when that can't change the result. PostgreSQL does the same for a condition
+// outside of a subquery, but realtime refreshes only recognize plain selects.
+let private tryPushWhere (where: ValueExpr) (select: SelectExpr) : SelectExpr option =
+    match select.Tree with
+    | SSelect sel when
+        not sel.Distinct
+        && Array.isEmpty sel.GroupBy
+        && Option.isNone sel.OrderLimit.Limit
+        && Option.isNone sel.OrderLimit.Offset
+        && Array.forall (fun (col: OrderColumn) -> isRowExpr col.Expr) sel.OrderLimit.OrderBy
+        ->
+        let columns = Dictionary<ColumnName, ValueExpr>()
+
+        let isPlain =
+            sel.Columns
+            |> Array.forall (function
+                | SCExpr(Some name, expr) -> isRowExpr expr && columns.TryAdd(name, expr)
+                | SCExpr(None, expr) -> isRowExpr expr
+                | SCAll _ -> false)
+
+        let mutable isKnown = isPlain
+
+        let expandColumn (ref: ColumnRef) =
+            match columns.TryGetValue ref.Name with
+            | (true, expr) when Option.isNone ref.Table -> expr
+            | _ ->
+                isKnown <- false
+                VEColumn ref
+
+        let innerWhere =
+            genericMapValueExpr
+                { idValueExprGenericMapper with
+                    ColumnReference = expandColumn
+                    Query =
+                        fun query ->
+                            // Its columns can refer to the outer select too.
+                            isKnown <- false
+                            query }
+                where
+
+        if isKnown then
+            let newWhere =
+                match sel.Where with
+                | None -> innerWhere
+                | Some oldWhere -> VEAnd(oldWhere, innerWhere)
+
+            Some
+                { select with
+                    Tree = SSelect { sel with Where = Some newWhere } }
+        else
+            None
+    | _ -> None
+
 type private ChunkApplier(chunk: QueryChunk) =
     let applyLimitSelectTreeExpr: SelectTreeExpr -> SelectTreeExpr =
         function
@@ -82,21 +155,26 @@ type private ChunkApplier(chunk: QueryChunk) =
             { select with
                 Tree = applyLimitSelectTreeExpr select.Tree }
         | Some where ->
-            // We need to create an outer SELECT with restrictions and its own limits.
-            let fromAlias =
-                { Name = SQLName "inner"
-                  Columns = None }
+            match tryPushWhere where select with
+            | Some newSelect ->
+                { newSelect with
+                    Tree = applyLimitSelectTreeExpr newSelect.Tree }
+            | None ->
+                // We need to create an outer SELECT with restrictions and its own limits.
+                let fromAlias =
+                    { Name = SQLName "inner"
+                      Columns = None }
 
-            let tableExpr = subSelectExpr fromAlias select
+                let tableExpr = subSelectExpr fromAlias select
 
-            let outerSelect =
-                { emptySingleSelectExpr with
-                    Columns = [| SCAll None |]
-                    From = Some <| FTableExpr tableExpr
-                    Where = Some where
-                    OrderLimit = applyToOrderLimit chunk emptyOrderLimitClause }
+                let outerSelect =
+                    { emptySingleSelectExpr with
+                        Columns = [| SCAll None |]
+                        From = Some <| FTableExpr tableExpr
+                        Where = Some where
+                        OrderLimit = applyToOrderLimit chunk emptyOrderLimitClause }
 
-            selectExpr (SSelect outerSelect)
+                selectExpr (SSelect outerSelect)
 
     member this.ApplySelectExpr select = applySelectExpr select
 
