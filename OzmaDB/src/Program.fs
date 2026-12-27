@@ -509,6 +509,7 @@ let private setupInstancesCache (webAppBuilder: WebApplicationBuilder) =
               LoggerFactory = sp.GetRequiredService<ILoggerFactory>()
               EventLogger = sp.GetRequiredService<EventLogger>()
               AllowAutoMark = ozmadbSection.GetValue("AllowAutoMark", false)
+              MainFieldSearchIndexes = ozmadbSection.GetValue("MainFieldSearchIndexes", false)
               JSHostSettings = jsHostSettings }
 
         InstancesCacheStore cacheParams

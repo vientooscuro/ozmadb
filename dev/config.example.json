@@ -9,6 +9,8 @@
   "ozmaDB": {
     "authAuthority": "https://keycloak-host/auth/realms/default",
     "allowAutoMark": true,
+    // Build a trigram index on every text main field.
+    // "mainFieldSearchIndexes": false,
     // "preload": "path/to/preload.json",
     // "redis": "redis-host:6379,password=password",
     "instancesSource": "static",
