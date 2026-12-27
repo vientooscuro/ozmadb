@@ -1510,7 +1510,8 @@ for insert into
 
                         if not isPrivileged && ret.UserView.UserView.Resolved.Privileged then
                             // Just to throw the exception properly.
-                            createNew query |> ignore
+                            let! _ = createNew query
+                            ()
 
                         return ret.UserView
                     }
@@ -1534,7 +1535,8 @@ for insert into
 
                         if not isPrivileged && ret.Privileged then
                             // Just to throw the exception properly.
-                            createNew query |> ignore
+                            let! _ = createNew query
+                            ()
 
                         return ret.Command
                     }
