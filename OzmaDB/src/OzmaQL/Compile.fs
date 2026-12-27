@@ -691,6 +691,8 @@ let emptyExprCompilationFlags =
 type private ExprContext =
     { CTEs: CTEBindings
       EntityAttributes: EntityAttributesMap
+      // Tables whose columns can be read without checking permissions of the current role.
+      UnrestrictedTables: Set<SQL.TableName>
       Flags: ExprCompilationFlags
       JoinNamespace: JoinNamespace
       RefContext: ReferenceContext
@@ -700,6 +702,7 @@ type private ExprContext =
 let private rootExprContext =
     { CTEs = Map.empty
       EntityAttributes = Map.empty
+      UnrestrictedTables = Set.empty
       Flags = emptyExprCompilationFlags
       JoinNamespace = rootJoinNamespace
       RefContext = RCExpr
@@ -711,6 +714,24 @@ let private attributeContext (isTopLevel: bool) (dependency: DependencyStatus) (
             AllowRequestLinesNumber = true }
     else
         ctx
+
+// New tables can shadow the outer ones, so restricted tables are explicitly removed.
+let private addFromTables (tables: FromMap) (ctx: ExprContext) : ExprContext =
+    let addTable (unrestricted: Set<SQL.TableName>) (name: SQL.TableName) (info: FromInfo) =
+        let isUnrestricted =
+            match (info.Entity, info.FromType) with
+            | (Some entity, _) -> entity.AsRoot
+            // Columns of a subquery have already been checked when it was compiled.
+            | (None, FTSubquery _) -> true
+            | (None, FTEntity _) -> false
+
+        if isUnrestricted then
+            Set.add name unrestricted
+        else
+            Set.remove name unrestricted
+
+    { ctx with
+        UnrestrictedTables = Map.fold addTable ctx.UnrestrictedTables tables }
 
 let private selectSignature (half: HalfCompiledSingleSelect) : SelectSignature =
     { MetaColumns = half.MetaColumns |> Map.map (fun name col -> col.Info)
@@ -1115,10 +1136,23 @@ type private QueryCompiler
     ) =
     // Only compiler can robustly detect used schemas and arguments, accounting for meta columns.
     let mutable arguments = initialArguments
+    // Only what is read or changed with the permissions of the current role. Superuser reads are tracked separately,
+    // because the same entity can be used in both ways.
     let mutable usedDatabase = emptyUsedDatabase
     let mutable asRootEntities: Set<ResolvedEntityRef> = Set.empty
-    // Entities that are also read or changed with the permissions of the current role.
-    let mutable restrictedEntities: Set<ResolvedEntityRef> = Set.empty
+
+    let useEntity (entityRef: ResolvedEntityRef) (usedEntity: UsedEntity) =
+        usedDatabase <- addUsedEntityRef entityRef usedEntity usedDatabase
+
+    let useEntityAsRoot (entityRef: ResolvedEntityRef) =
+        asRootEntities <- Set.add entityRef asRootEntities
+
+    // Reads from any table that is not known to be unrestricted are checked.
+    let isRestrictedTable (ctx: ExprContext) (tableRef: SQL.TableRef option) =
+        match tableRef with
+        | Some { Schema = None; Name = name } -> not (Set.contains name ctx.UnrestrictedTables)
+        | _ -> true
+
     let mutable referenceArgumentCache: Map<string, SQL.SelectExpr> = Map.empty
     let mutable requestLinesNumberPlaceholderId: int option = None
 
@@ -1445,7 +1479,8 @@ type private QueryCompiler
         let entityInfo =
             { Ref = entityRef
               IsInner = true
-              AsRoot = opEntity.AsRoot
+              // Changes are always restricted.
+              AsRoot = false
               Check = checkExpr }
 
         let fromInfo =
@@ -1455,10 +1490,7 @@ type private QueryCompiler
               MainSubEntity = None
               Attributes = emptyEntityAttributes }
 
-        if not opEntity.AsRoot then
-            restrictedEntities <- Set.add entityRef restrictedEntities
-
-        usedDatabase <- addUsedEntityRef entityRef usedEntitySelect usedDatabase
+        useEntity entityRef usedEntitySelect
 
         (newAlias, fromInfo, fTable)
 
@@ -1481,12 +1513,18 @@ type private QueryCompiler
             | None -> raisef QueryCompileException "Failed to find field: %O" boundRef
             | Some f -> f
 
+        let isRestricted = isRestrictedTable args.Context args.TableRef
+
+        let useOwnField (ref: ResolvedFieldRef) =
+            if isRestricted then
+                usedDatabase <- addUsedFieldRef ref usedFieldSelect usedDatabase
+
         match fieldInfo.Field with
         | RId ->
-            usedDatabase <- addUsedFieldRef boundRef usedFieldSelect usedDatabase
+            useOwnField boundRef
             (args.Paths, realColumn ())
         | RSubEntity ->
-            usedDatabase <- addUsedFieldRef boundRef usedFieldSelect usedDatabase
+            useOwnField boundRef
 
             match args.Context.RefContext with
             | RCExpr ->
@@ -1504,9 +1542,7 @@ type private QueryCompiler
                 (args.Paths, expr)
             | RCTypeExpr -> (args.Paths, realColumn ())
         | RColumnField col ->
-            usedDatabase <-
-                addUsedField boundRef.Entity.Schema boundRef.Entity.Name fieldInfo.Name usedFieldSelect usedDatabase
-
+            useOwnField { boundRef with Name = fieldInfo.Name }
             (args.Paths, realColumn ())
         | RComputedField comp when comp.IsMaterialized && not args.Context.Flags.ForceNoMaterialized ->
             let rootInfo =
@@ -1517,7 +1553,18 @@ type private QueryCompiler
                     Option.get rootField.Root
                 | _ -> Option.get comp.Root
 
-            usedDatabase <- unionUsedDatabases rootInfo.UsedDatabase usedDatabase
+            // Only superuser arrows are allowed in materialized fields, so other entities there are read as root.
+            for KeyValue(schemaName, usedSchema) in rootInfo.UsedDatabase.Schemas do
+                for KeyValue(entityName, usedEntity) in usedSchema.Entities do
+                    let usedRef =
+                        { Schema = schemaName
+                          Name = entityName }
+
+                    if (getEntityByRef usedRef).Root <> entity.Root then
+                        useEntityAsRoot usedRef
+                    else if isRestricted then
+                        useEntity usedRef usedEntity
+
             (args.Paths, realColumn ())
         | RComputedField comp ->
             // Right now don't support renamed fields for computed fields.
@@ -1593,10 +1640,20 @@ type private QueryCompiler
         let newEntity = getEntityByRef newEntityRef
         let newFieldInfo = newEntity.FindField arrow.Name |> Option.get
         let newColumnName = resolvedFieldColumnName newFieldInfo.Field
-        usedDatabase <- addUsedEntityRef newEntityRef usedEntitySelect usedDatabase
 
-        if not args.AsRoot then
-            restrictedEntities <- Set.add newEntityRef restrictedEntities
+        if args.AsRoot then
+            useEntityAsRoot newEntityRef
+        else
+            useEntity newEntityRef usedEntitySelect
+
+        let makeNewContext (newTableName: SQL.TableName) =
+            { args.Context with
+                Flags = emptyExprCompilationFlags
+                UnrestrictedTables =
+                    if args.AsRoot then
+                        Set.add newTableName args.Context.UnrestrictedTables
+                    else
+                        Set.remove newTableName args.Context.UnrestrictedTables }
 
         let pathKey =
             { Table = (Option.get args.TableRef).Name
@@ -1628,9 +1685,7 @@ type private QueryCompiler
                 let newArgs =
                     { args with
                         // We allow both materialized fields and table refs for the referenced rows.
-                        Context =
-                            { args.Context with
-                                Flags = emptyExprCompilationFlags }
+                        Context = makeNewContext newTableRef.Name
                         Paths = bogusPaths
                         CheckNullExpr = newCheckNullExpr
                         TableRef = Some newTableRef
@@ -1657,9 +1712,7 @@ type private QueryCompiler
 
                 let newArgs =
                     { args with
-                        Context =
-                            { args.Context with
-                                Flags = emptyExprCompilationFlags }
+                        Context = makeNewContext newTableRef.Name
                         Paths = bogusPaths
                         CheckNullExpr = newCheckNullExpr
                         TableRef = Some newTableRef
@@ -1684,7 +1737,9 @@ type private QueryCompiler
         function
         | [] -> compileBoundRef args fieldRef columnName
         | (newEntityRef, arrow) :: refs ->
-            usedDatabase <- addUsedFieldRef fieldRef usedFieldSelect usedDatabase
+            if isRestrictedTable args.Context args.TableRef then
+                usedDatabase <- addUsedFieldRef fieldRef usedFieldSelect usedDatabase
+
             compileBoundPathFrom args columnName newEntityRef arrow refs
 
     and compileReferenceArgument
@@ -1731,12 +1786,12 @@ type private QueryCompiler
                       Name = sqlFunId }
 
             let pathArgs =
-                { Context = ctx
+                { Context = addFromTables fromRes.Tables ctx
                   Extra = extra
                   Paths = emptyJoinPaths
                   CheckNullExpr = Some argIdRef
                   TableRef = Some argTableRef
-                  AsRoot = asRoot }
+                  AsRoot = firstArrow.AsRoot }
                 : CompileBoundRefArgs
 
             let fieldRef =
@@ -2437,7 +2492,7 @@ type private QueryCompiler
             | None -> (Map.empty, emptyJoinPaths, None)
 
         let ctx =
-            { ctx with
+            { addFromTables fromMap ctx with
                 EntityAttributes = fromMap |> Map.map (fun name fromInfo -> fromInfo.Attributes) }
 
         let mutable paths = fromPaths
@@ -3309,10 +3364,9 @@ type private QueryCompiler
                   Attributes = emptyEntityAttributes }
 
             if from.AsRoot then
-                asRootEntities <- Set.add entityRef asRootEntities
+                useEntityAsRoot entityRef
             else
-                restrictedEntities <- Set.add entityRef restrictedEntities
-                usedDatabase <- addUsedEntityRef entityRef usedEntitySelect usedDatabase
+                useEntity entityRef usedEntitySelect
 
             let res =
                 { Tables = Map.singleton newAlias.Name fromInfo
@@ -3381,7 +3435,8 @@ type private QueryCompiler
                 | _ -> false
 
             let (fromRes2, r2) =
-                compileFromExpr ctx fromRes1.Joins.NextJoinId main2 isInner2 join.B
+                // `LATERAL` expressions can refer to the tables on the left.
+                compileFromExpr (addFromTables fromRes1.Tables ctx) fromRes1.Joins.NextJoinId main2 isInner2 join.B
 
             let fromMap = Map.unionUnique fromRes1.Tables fromRes2.Tables
 
@@ -3394,7 +3449,7 @@ type private QueryCompiler
                 match join.Condition with
                 | None -> (joinPaths, None)
                 | Some condition ->
-                    let (paths, expr) = compileFieldExpr ctx joinPaths condition
+                    let (paths, expr) = compileFieldExpr (addFromTables fromMap ctx) joinPaths condition
                     (paths, Some expr)
 
             let augmentedJoinPaths = Map.difference newJoinPaths.Map joinPaths.Map
@@ -3470,8 +3525,7 @@ type private QueryCompiler
             { usedEntityInsert with
                 Fields = usedFields }
 
-        restrictedEntities <- Set.add entityRef restrictedEntities
-        usedDatabase <- addUsedEntityRef entityRef usedEntity usedDatabase
+        useEntity entityRef usedEntity
 
         let compileField fieldName (field: ResolvedColumnField) =
             let extra = { Name = fieldName }: RealFieldAnnotation
@@ -3547,8 +3601,7 @@ type private QueryCompiler
                 { usedEntityUpdate with
                     Fields = Map.singleton name usedFieldUpdate }
 
-            restrictedEntities <- Set.add entityRef restrictedEntities
-            usedDatabase <- addUsedEntityRef entityRef usedEntity usedDatabase
+            useEntity entityRef usedEntity
             (paths, SQL.UAESet(compileAssignField name, newExpr))
         | UAESelect(cols, select) ->
             let newCols = Array.map compileAssignField cols
@@ -3558,8 +3611,7 @@ type private QueryCompiler
                 { usedEntityUpdate with
                     Fields = cols |> Seq.map (fun name -> (name, usedFieldUpdate)) |> Map.ofSeq }
 
-            restrictedEntities <- Set.add entityRef restrictedEntities
-            usedDatabase <- addUsedEntityRef entityRef usedEntity usedDatabase
+            useEntity entityRef usedEntity
             (paths0, SQL.UAESelect(newCols, newSelect))
 
     and compileGenericUpdateExpr
@@ -3586,6 +3638,8 @@ type private QueryCompiler
                 let fromMap = Map.unionUnique fromMap fromRes.Tables
                 (fromMap, fromRes.Joins, Some newFrom)
             | None -> (fromMap, emptyJoinPaths, None)
+
+        let ctx = addFromTables fromMap ctx
 
         let mutable paths = emptyJoinPaths
 
@@ -3711,15 +3765,13 @@ type private QueryCompiler
                 { usedEntityUpdate with
                     Fields = Map.singleton name usedFieldUpdate }
 
-            restrictedEntities <- Set.add entityRef restrictedEntities
-            usedDatabase <- addUsedEntityRef entityRef usedEntity usedDatabase
+            useEntity entityRef usedEntity
         | UAESelect(cols, expr) ->
             let usedEntity =
                 { usedEntityUpdate with
                     Fields = cols |> Seq.map (fun name -> (name, usedFieldUpdate)) |> Map.ofSeq }
 
-            restrictedEntities <- Set.add entityRef restrictedEntities
-            usedDatabase <- addUsedEntityRef entityRef usedEntity usedDatabase
+            useEntity entityRef usedEntity
 
     and compileUpdateExpr
         (flags: SelectFlags)
@@ -3728,8 +3780,7 @@ type private QueryCompiler
         : TempSelectInfo * SQL.UpdateExpr =
         let (selectInfo, ret) = compileGenericUpdateExpr flags ctx update
         let entityRef = getResolvedEntityRef update.Entity.Ref
-        restrictedEntities <- Set.add entityRef restrictedEntities
-        usedDatabase <- addUsedEntityRef entityRef usedEntityUpdate usedDatabase
+        useEntity entityRef usedEntityUpdate
         (selectInfo, ret)
 
     and compileDeleteExpr
@@ -3749,8 +3800,7 @@ type private QueryCompiler
 
         let (selectInfo, updateRet) = compileGenericUpdateExpr flags ctx update
         let entityRef = getResolvedEntityRef update.Entity.Ref
-        restrictedEntities <- Set.add entityRef restrictedEntities
-        usedDatabase <- addUsedEntityRef entityRef usedEntityDelete usedDatabase
+        useEntity entityRef usedEntityDelete
 
         let ret =
             { CTEs = updateRet.CTEs
@@ -3880,31 +3930,8 @@ type private QueryCompiler
 
     member this.ColumnName name = columnName name
 
-    member this.UsedDatabase =
-        // An entity which is read both ways still needs its permissions checked.
-        let rootOnlyEntities = Set.difference asRootEntities restrictedEntities
-
-        if Set.isEmpty rootOnlyEntities then
-            usedDatabase
-        else
-            let filterEntity (schemaName: SchemaName) (entityName: EntityName) =
-                not (
-                    Set.contains
-                        { Schema = schemaName
-                          Name = entityName }
-                        rootOnlyEntities
-                )
-
-            let schemas =
-                usedDatabase.Schemas
-                |> Map.map (fun schemaName usedSchema ->
-                    { Entities =
-                        Map.filter (fun entityName _ -> filterEntity schemaName entityName) usedSchema.Entities }
-                    : UsedSchema)
-                |> Map.filter (fun _ usedSchema -> not (Map.isEmpty usedSchema.Entities))
-
-            { usedDatabase with Schemas = schemas }
-
+    // Only the restricted usages, see `asRootEntities` for the rest.
+    member this.UsedDatabase = usedDatabase
     member this.Arguments = arguments
     member this.RequestLinesNumberPlaceholderId = requestLinesNumberPlaceholderId
 

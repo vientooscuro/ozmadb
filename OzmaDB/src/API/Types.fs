@@ -280,6 +280,8 @@ type IRequestContext =
     abstract member RunWithSource: EventSource -> (unit -> Task<'a>) -> Task<'a>
     abstract member PretendRole: PretendRoleRequest -> (unit -> Task<'a>) -> Task<Result<'a, PretendErrorInfo>>
     abstract member PretendUser: PretendUserRequest -> (unit -> Task<'a>) -> Task<Result<'a, PretendErrorInfo>>
+    // Only for code that has already checked that the current role is allowed to do this.
+    abstract member RunAsRoot: (unit -> Task<'a>) -> Task<'a>
     abstract member IsPrivileged: bool
 
 [<SerializeAsObject("error")>]

@@ -21,18 +21,10 @@ open OzmaDB.Triggers.Source
 open OzmaDB.Triggers.Merge
 open OzmaDB.Triggers.Run
 open OzmaDB.Triggers.Time
-open OzmaDB.Permissions.Source
 open OzmaDB.Permissions.Types
 open OzmaDB.Operations.Entity
 open OzmaDB.Operations.Command
 open OzmaDB.API.Types
-
-let private isTriggerPrivileged (triggerRef: TriggerRef) (role: ResolvedRole) : bool =
-    role.PrivilegedTriggers
-    |> Set.exists (function
-        | SPTAll -> true
-        | SPTSchema schema -> schema = triggerRef.Schema
-        | SPTTrigger ref -> ref = triggerRef)
 
 let private insertEntryComments (ref: ResolvedEntityRef) (role: RoleType) (_arguments: LocalArgumentsMap) =
     let refStr = sprintf "insert into %O" ref
@@ -170,26 +162,10 @@ type EntitiesAPI(api: IOzmaDBAPI) =
         | None -> ()
         | Some maxSize -> ctx.ScheduleBeforeCommit "check_max_size" checkSizeQuota
 
-    let shouldElevateTrigger (ref: TriggerRef) =
-        match rctx.User.Effective.Type with
-        | RTRoot -> false
-        | RTRole roleInfo ->
-            match roleInfo.Role with
-            | Some role -> isTriggerPrivileged ref role
-            | None -> false
-
     let withTriggerElevation (ref: TriggerRef) (f: unit -> Task<'a>) : Task<'a> =
-        task {
-            if shouldElevateTrigger ref then
-                let! result = rctx.PretendRole { AsRole = PRRoot } f
-
-                return
-                    match result with
-                    | Ok r -> r
-                    | Error _ -> failwith "Unexpected PretendRole error when elevating trigger"
-            else
-                return! f ()
-        }
+        match rctx.User.Effective.Type with
+        | RTRole { Role = Some role } when isPrivileged ref.Schema ref role.PrivilegedTriggers -> rctx.RunAsRoot f
+        | _ -> f ()
 
     let runArgsTrigger
         (run: TriggerScript -> Task<ArgsTriggerResult>)
