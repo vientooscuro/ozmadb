@@ -2248,36 +2248,23 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
             if name = requestLinesNumberFunction && Array.isEmpty args then
                 Some(FTScalar SFTInt)
             else
-                let sqlName = SQL.SQLName <| string name
-
-                let sqlArgs =
-                    args
-                    |> Array.map (fun arg -> tryInferResolvedFieldExprType arg |> Option.map compileFieldType)
-
-                match Map.tryFind sqlName SQL.sqlKnownFunctions with
-                | Some overloads ->
-                    match SQL.findFunctionOverloads overloads sqlArgs with
-                    | None -> None
-                    | Some(_, ret) -> Some <| decompileFieldType ret
-                | None ->
-                    match Map.tryFind sqlName pgFunctions.Signatures with
-                    | Some overloads ->
-                        match SQL.findFunctionOverloads overloads sqlArgs with
-                        | None -> None
-                        | Some(_, ret) -> Some <| decompileFieldType ret
-                    | None -> None
-        | FEWindowFunc(name, args, _) ->
-            match Map.tryFind (SQL.SQLName <| string name) SQL.sqlKnownFunctions with
-            | Some overloads ->
-                let sqlArgs =
-                    args
-                    |> Array.map (fun arg -> tryInferResolvedFieldExprType arg |> Option.map compileFieldType)
-
-                match SQL.findFunctionOverloads overloads sqlArgs with
-                | None -> None
-                | Some(_, ret) -> Some <| decompileFieldType ret
-            | None -> None
+                inferFunctionType name args
+        | FEWindowFunc(name, args, _) -> inferFunctionType name args
         | _ -> None
+
+    and inferFunctionType (name: FunctionName) (args: ResolvedFieldExpr[]) : ResolvedFieldType option =
+        let sqlName = SQL.SQLName <| string name
+
+        let sqlArgs =
+            Array.map (tryInferResolvedFieldExprType >> Option.map compileFieldType) args
+
+        SQL.tryFunctionReturnType SQL.sqlKnownFunctions sqlName sqlArgs
+        |> Option.orElseWith (fun () -> SQL.tryFunctionReturnType pgFunctions.Signatures sqlName sqlArgs)
+        |> Option.bind (function
+            // OzmaQL has no such types.
+            | SQL.VTScalar(SQL.STBigInt | SQL.STRegclass | SQL.STLocalDateTime)
+            | SQL.VTArray(SQL.STBigInt | SQL.STRegclass | SQL.STLocalDateTime) -> None
+            | typ -> Some <| decompileFieldType typ)
 
     let applyAlias (alias: EntityAlias) (results: SubqueryFields) : SubqueryFields =
         checkName alias.Name
@@ -3472,8 +3459,6 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                 | TETableFunc(funcName, args) ->
                     checkFunctionAllowed funcName
 
-                    let sqlFuncName = SQL.SQLName <| string funcName
-
                     let mutable argsInfo = emptySubqueryExprInfo
 
                     let newArgs =
@@ -3500,22 +3485,14 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                                 "Table function alias must define exactly one column, got %i"
                                 (Array.length fields)
 
-                    let returnType =
-                        let sqlArgs =
-                            newArgs
-                            |> Array.map (fun arg -> tryInferResolvedFieldExprType arg |> Option.map compileFieldType)
+                    let returnType = inferFunctionType funcName newArgs
 
-                        match Map.tryFind sqlFuncName SQL.sqlKnownFunctions with
-                        | None -> None
-                        | Some overloads ->
-                            match SQL.findFunctionOverloads overloads sqlArgs with
-                            | None ->
-                                raisef
-                                    QueryResolveException
-                                    "Couldn't deduce table function overload: %O(%s)"
-                                    funcName
-                                    (newArgs |> Seq.map string |> String.concat ", ")
-                            | Some(_, ret) -> Some <| decompileFieldType ret
+                    if Option.isNone returnType && Map.containsKey funcName allowedTableFunctions then
+                        raisef
+                            QueryResolveException
+                            "Couldn't deduce table function overload: %O(%s)"
+                            funcName
+                            (newArgs |> Seq.map string |> String.concat ", ")
 
                     let fieldsMap =
                         Map.singleton

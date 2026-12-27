@@ -561,6 +561,15 @@ let findFunctionOverloads
 
             filterOverloadsByUnknowns considered args
 
+let tryFunctionReturnType
+    (functions: Map<FunctionName, FunctionSignaturesMap>)
+    (name: FunctionName)
+    (args: SimpleValueType option[])
+    : SimpleValueType option =
+    Map.tryFind name functions
+    |> Option.bind (fun overloads -> findFunctionOverloads overloads args)
+    |> Option.map snd
+
 // https://www.postgresql.org/docs/current/typeconv-oper.html
 let findBinaryOpOverloads
     (signatures: BinaryOperatorSignaturesMap)
