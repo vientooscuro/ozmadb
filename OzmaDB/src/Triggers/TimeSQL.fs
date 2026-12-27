@@ -215,13 +215,6 @@ let buildTimeTriggersMeta (layout: Layout) (userLayout: Layout) (triggers: Merge
     |> Seq.map buildOne
     |> Seq.fold SQL.unionDatabaseMeta SQL.emptyDatabaseMeta
 
-/// Entities with time triggers whose tables belong to the system, so the queue is not maintained for them.
-let unsupportedTimeTriggers (layout: Layout) (userLayout: Layout) (triggers: MergedTriggers) : ResolvedEntityRef[] =
-    getTimeTables layout triggers
-    |> Seq.map (fun table -> table.Ref)
-    |> Seq.filter (userLayout.FindEntity >> Option.isNone)
-    |> Seq.toArray
-
 let private changesTimeTriggers (operation: SQL.SchemaOperation) =
     let isTimeFunction (func: SQL.SchemaObject) =
         (string func.Name).StartsWith functionPrefix

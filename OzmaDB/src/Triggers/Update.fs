@@ -9,6 +9,7 @@ open OzmaDB.OzmaUtils
 open OzmaDBSchema.System
 open OzmaDB.Operations.Update
 open OzmaDB.OzmaQL.AST
+open OzmaDB.Layout.Types
 open OzmaDB.Triggers.Source
 open OzmaDB.Triggers.Types
 open OzmaDB.Triggers.Run
@@ -179,3 +180,45 @@ let private checkTriggerName (ref: TriggerRef) : Expr<Trigger -> bool> =
 let markBrokenTriggers (db: SystemContext) (triggers: PreparedTriggers) (cancellationToken: CancellationToken) : Task =
     let checks = findBrokenTriggers triggers |> Seq.map checkTriggerName
     genericMarkBroken db.Triggers checks cancellationToken
+
+/// Sets `allow_broken` for triggers with time fields on system entities, which older versions accepted.
+/// Returns all such triggers, including those that are allowed to be broken already.
+let markUnsupportedTimeTriggers
+    (db: SystemContext)
+    (isSystemSchema: SchemaName -> bool)
+    (layout: Layout)
+    (triggers: SourceTriggers)
+    (cancellationToken: CancellationToken)
+    : Task<TriggerRef[]> =
+    task {
+        let unsupported =
+            seq {
+                for KeyValue(schemaName, db) in triggers.Schemas do
+                    for KeyValue(entitySchemaName, schema) in db.Schemas do
+                        for KeyValue(entityName, entityTriggers) in schema.Entities do
+                            let entityRef =
+                                { Schema = entitySchemaName
+                                  Name = entityName }
+
+                            match layout.FindEntity entityRef with
+                            | Some entity when isSystemSchema entity.Root.Schema ->
+                                for KeyValue(triggerName, trigger) in entityTriggers.Triggers do
+                                    if not (Array.isEmpty trigger.OnTimeFields) then
+                                        let ref: TriggerRef =
+                                            { Schema = schemaName
+                                              Entity = entityRef
+                                              Name = triggerName }
+
+                                        yield (ref, trigger)
+                            | _ -> ()
+            }
+            |> Seq.toArray
+
+        let checks =
+            unsupported
+            |> Seq.filter (fun (ref, trigger) -> not (trigger.AllowBroken || isSystemSchema ref.Schema))
+            |> Seq.map (fst >> checkTriggerName)
+
+        do! genericMarkBroken db.Triggers checks cancellationToken
+        return Array.map fst unsupported
+    }

@@ -676,6 +676,7 @@ let initialMigratePreload
     : Task<bool * Layout * SQL.DatabaseMeta> =
     task {
         logger.LogInformation("Migrating system entities to the current version")
+        let isSystemSchema name = Map.containsKey name preload.Schemas
         let sourcePreloadLayout = preloadLayout preload
         let preloadLayout = resolveLayout false sourcePreloadLayout
         let (_, newSystemMeta) = buildFullLayoutMeta preloadLayout preloadLayout
@@ -761,7 +762,7 @@ let initialMigratePreload
                     return! updateTriggers conn.System triggers cancellationToken
                 with e ->
                     // Maybe we'll get a better error
-                    let triggers = resolveTriggers preloadLayout false triggers
+                    let triggers = resolveTriggers isSystemSchema preloadLayout false triggers
                     return reraise' e
             }
 
@@ -798,10 +799,17 @@ let initialMigratePreload
         let! sourceTriggers = buildSchemaTriggers conn.System None cancellationToken
 
         let mergedTriggers =
-            resolveTriggers layout true sourceTriggers |> mergeTriggers layout
+            resolveTriggers isSystemSchema layout true sourceTriggers
+            |> mergeTriggers layout
 
-        for ref in unsupportedTimeTriggers layout userLayout mergedTriggers do
-            logger.LogWarning("Time triggers are not supported for system entities: {entity}", ref)
+        let! unsupportedTriggers =
+            markUnsupportedTimeTriggers conn.System isSystemSchema layout sourceTriggers cancellationToken
+
+        for ref in unsupportedTriggers do
+            logger.LogWarning(
+                "Time fields of trigger {trigger} are ignored: they are not supported for system entities",
+                ref
+            )
 
         let (_, newLayoutMeta) = buildFullLayoutMeta layout userLayout
 

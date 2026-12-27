@@ -606,6 +606,9 @@ for insert into
             { views with
                 Schemas = Map.add adminName upgradedSchema views.Schemas }
 
+    let resolveTriggers =
+        resolveTriggers (fun name -> Map.containsKey name preload.Schemas)
+
     let filterUserLayout (layout: Layout) : Layout =
         { Schemas = filterUserSchemas preload layout.Schemas
           SaveRestoredEntities = layout.SaveRestoredEntities }
@@ -1380,9 +1383,6 @@ for insert into
 
                         let mergedTriggers = mergeTriggers layout triggers
                         let userLayout = filterUserLayout layout
-
-                        for ref in unsupportedTimeTriggers layout userLayout mergedTriggers do
-                            logger.LogWarning("Time triggers are not supported for system entities: {entity}", ref)
 
                         // Actually migrate.
                         let (newAssertions, layoutMeta) = buildFullLayoutMeta layout userLayout
