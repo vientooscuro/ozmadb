@@ -1170,7 +1170,9 @@ for insert into
 
                             let layout =
                                 try
-                                    resolveLayout forceAllowBroken sourceLayout
+                                    let layout = resolveLayout forceAllowBroken sourceLayout
+                                    checkSaveRestoredArrays layout
+                                    layout
                                 with :? ResolveLayoutException as e when e.IsUserException ->
                                     raise
                                     <| ContextException(
