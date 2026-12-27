@@ -1,6 +1,8 @@
 module OzmaDB.Outbox.HTTP
 
 open System
+open System.Buffers
+open System.IO
 open System.Net.Http
 open System.Text
 open System.Threading
@@ -15,6 +17,8 @@ type OutboundHttpPolicy =
       MaxTimeoutMs: int
       MaxRetries: int
       RetryBaseDelayMs: int
+      // Counted after decompression.
+      MaxResponseBytes: int
       UserAgent: string }
 
 let defaultOutboundHttpPolicy =
@@ -24,6 +28,7 @@ let defaultOutboundHttpPolicy =
       MaxTimeoutMs = 15000
       MaxRetries = 2
       RetryBaseDelayMs = 200
+      MaxResponseBytes = 10 * 1024 * 1024
       UserAgent = "ozmadb/0.0" }
 
 [<NoComparison; NoEquality>]
@@ -33,15 +38,22 @@ type HttpDispatchRequest =
       Headers: Map<string, string>
       Body: string option
       TimeoutMs: int option
+      // By default only safe methods are retried.
       Retries: int option
-      RetryBaseDelayMs: int option }
+      RetryBaseDelayMs: int option
+      // Cut a response body that is too large instead of failing.
+      TruncateBody: bool }
 
 [<NoComparison; NoEquality>]
 type HttpDispatchResponse =
     { Status: int
       Url: string
       Headers: Map<string, string[]>
-      Body: string }
+      Body: string
+      IsTruncated: bool }
+
+type ResponseTooLargeException(maxBytes: int) =
+    inherit Exception(sprintf "HTTP response is too large, the limit is %i bytes" maxBytes)
 
 let private normalizeHostPattern (pattern: string) = pattern.Trim().ToLowerInvariant()
 
@@ -80,11 +92,20 @@ let validateUrlAgainstPolicy (policy: OutboundHttpPolicy) (rawUrl: string) : Res
         else
             Ok uri
 
+/// Safe methods can be repeated without changing anything at the receiver.
+let isSafeMethod (method: string) =
+    match method with
+    | "GET"
+    | "HEAD"
+    | "OPTIONS" -> true
+    | _ -> false
+
+let normalizeMethod (method: string) = method.Trim().ToUpperInvariant()
+
 let private isRetriableStatus (status: int) = status = 429 || status >= 500
 
 let private retryDelayMs (attempt: int) (baseDelayMs: int) =
-    let pow = pown 2 (max 0 attempt)
-    min 30000 (max 1 baseDelayMs * pow)
+    min 30000 (baseDelayMs * pown 2 (min 15 attempt))
 
 let private mergeHeaders (response: HttpResponseMessage) : Map<string, string[]> =
     seq {
@@ -122,14 +143,52 @@ let private setHeaders (msg: HttpRequestMessage) (headers: Map<string, string>) 
             | null -> ()
             | content -> content.Headers.TryAddWithoutValidation(k, v) |> ignore
 
+let private readBody
+    (maxBytes: int)
+    (truncate: bool)
+    (content: HttpContent)
+    (cancellationToken: CancellationToken)
+    : Task<struct (string * bool)> =
+    task {
+        use! stream = content.ReadAsStreamAsync(cancellationToken)
+        use body = new MemoryStream()
+        let chunk = ArrayPool<byte>.Shared.Rent(16384)
+
+        try
+            let mutable isTruncated = false
+            let mutable isFinished = false
+
+            while not isFinished do
+                let! count = stream.ReadAsync(chunk.AsMemory(), cancellationToken)
+
+                if count = 0 then
+                    isFinished <- true
+                elif int64 count > int64 maxBytes - body.Length then
+                    if not truncate then
+                        raise <| ResponseTooLargeException(maxBytes)
+
+                    body.Write(chunk, 0, maxBytes - int body.Length)
+                    isTruncated <- true
+                    isFinished <- true
+                else
+                    body.Write(chunk, 0, count)
+
+            // Decodes the text the same way as for the original content.
+            use buffered = new ByteArrayContent(body.GetBuffer(), 0, int body.Length)
+            buffered.Headers.ContentType <- content.Headers.ContentType
+            let! text = buffered.ReadAsStringAsync(cancellationToken)
+            return struct (text, isTruncated)
+        finally
+            ArrayPool<byte>.Shared.Return(chunk)
+    }
+
+/// The policy must be normalized with `normalizePolicy`.
 let dispatchHttp
     (policy: OutboundHttpPolicy)
     (req: HttpDispatchRequest)
     (cancellationToken: CancellationToken)
     : Task<HttpDispatchResponse> =
     task {
-        let policy = normalizePolicy policy
-
         if not policy.Enabled then
             failwith "Outbound HTTP is disabled"
 
@@ -144,19 +203,22 @@ let dispatchHttp
             |> min policy.MaxTimeoutMs
             |> max 1
 
+        let methodStr =
+            match String.IsNullOrWhiteSpace(req.Method) with
+            | true -> "GET"
+            | false -> normalizeMethod req.Method
+
         let retries =
             req.Retries
-            |> Option.defaultValue policy.MaxRetries
+            |> Option.defaultValue (if isSafeMethod methodStr then policy.MaxRetries else 0)
             |> min policy.MaxRetries
             |> max 0
 
         let retryBaseDelayMs =
-            req.RetryBaseDelayMs |> Option.defaultValue policy.RetryBaseDelayMs |> max 1
-
-        let methodStr =
-            match String.IsNullOrWhiteSpace(req.Method) with
-            | true -> "GET"
-            | false -> req.Method.Trim().ToUpperInvariant()
+            req.RetryBaseDelayMs
+            |> Option.defaultValue policy.RetryBaseDelayMs
+            |> min 30000
+            |> max 1
 
         let mutable attempt = 0
         let mutable lastError = None: exn option
@@ -182,13 +244,15 @@ let dispatchHttp
                 use! response =
                     client.Value.SendAsync(requestMessage, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
 
-                let! body = response.Content.ReadAsStringAsync(timeoutCts.Token)
+                let! struct (body, isTruncated) =
+                    readBody policy.MaxResponseBytes req.TruncateBody response.Content timeoutCts.Token
 
                 let parsedResponse =
                     { Status = int response.StatusCode
                       Url = string uri
                       Headers = mergeHeaders response
-                      Body = body }
+                      Body = body
+                      IsTruncated = isTruncated }
 
                 lastResponse <- Some parsedResponse
 

@@ -1,6 +1,7 @@
 module OzmaDB.JavaScript.Runtime
 
 open System
+open System.Diagnostics
 open System.Threading
 open System.Threading.Tasks
 open System.Runtime.CompilerServices
@@ -909,6 +910,8 @@ and JSException(message: string, value: IJavaScriptObject, innerException: exn) 
 
     member this.Value = value
 
+let private maxStopTime = TimeSpan.FromSeconds(5.0)
+
 [<AbstractClass>]
 type SchedulerJSEngine<'s when 's :> Task.ICustomTaskScheduler>(runtime: JSRuntime, env: JSEnvironment) =
     inherit JSEngine(runtime, env)
@@ -931,6 +934,28 @@ type SchedulerJSEngine<'s when 's :> Task.ICustomTaskScheduler>(runtime: JSRunti
         base.StartAsyncHostTask(wrappedRunTask)
 
     abstract CreateScheduler: unit -> 's
+
+    // After a cancellation, a script resumed by a host task may still run in another thread. The registration
+    // that interrupts it may already be disposed, and the runtime must not be reused until the script stops.
+    member private this.StopScript(currScheduler: 's) : Task =
+        task {
+            let stopped = currScheduler.WaitAll CancellationToken.None
+            let startTime = Stopwatch.GetTimestamp()
+            let mutable isWaiting = not stopped.IsCompleted
+
+            while isWaiting do
+                // Host tasks can resume the script again, so one interrupt may not be enough.
+                this.Engine.Interrupt()
+                let! _ = Task.WhenAny(stopped, Task.Delay 50)
+
+                if stopped.IsCompleted then
+                    isWaiting <- false
+                elif Stopwatch.GetElapsedTime(startTime) > maxStopTime then
+                    Log.Error("Failed to stop a cancelled script, its runtime is abandoned")
+                    // Keeps the runtime from being reused.
+                    this.Runtime.SetMetMemoryLimit()
+                    isWaiting <- false
+        }
 
     // F# is dumb here.
     member private this.BaseRunAsyncJSFunction
@@ -964,7 +989,12 @@ type SchedulerJSEngine<'s when 's :> Task.ICustomTaskScheduler>(runtime: JSRunti
             let retTask =
                 this.BaseRunAsyncJSFunction(func, args, newWhenPromiseFinished, cancellationToken)
 
-            do! currScheduler.WaitAll(cancellationToken)
+            try
+                do! currScheduler.WaitAll(cancellationToken)
+            with e when cancellationToken.IsCancellationRequested ->
+                do! this.StopScript currScheduler
+                reraise' e
+
             this.Runtime.MemoryLimitCancellationToken.ThrowIfCancellationRequested()
 
             if not promiseFinished then

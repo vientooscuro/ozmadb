@@ -243,6 +243,10 @@ type PgFunctions =
       // in queries that are not written by an administrator.
       Unprivileged: Set<FunctionName> }
 
+// These are not callable from OzmaQL at all, even in queries written by an administrator.
+let isDangerousFunction (SQLName name: FunctionName) : bool =
+    PgCatalogContext.IsDangerousFunction name
+
 let emptyPgFunctions =
     { Signatures = Map.empty
       Unprivileged = Set.empty }
@@ -560,6 +564,15 @@ let findFunctionOverloads
                 |> Seq.toArray
 
             filterOverloadsByUnknowns considered args
+
+let tryFunctionReturnType
+    (functions: Map<FunctionName, FunctionSignaturesMap>)
+    (name: FunctionName)
+    (args: SimpleValueType option[])
+    : SimpleValueType option =
+    Map.tryFind name functions
+    |> Option.bind (fun overloads -> findFunctionOverloads overloads args)
+    |> Option.map snd
 
 // https://www.postgresql.org/docs/current/typeconv-oper.html
 let findBinaryOpOverloads

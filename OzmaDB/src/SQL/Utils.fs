@@ -52,6 +52,19 @@ let renderSqlString (str: string) =
     strBuilder.ToString()
 
 
+/// For text from outside: PostgreSQL can't store NUL characters.
+let renderSqlTruncatedString (maxLength: int) (str: string) =
+    str.Replace("\000", "")
+    |> OzmaDB.OzmaUtils.String.truncate maxLength
+    |> renderSqlString
+
+/// For `last_error` and similar columns.
+let renderSqlErrorText (error: string) =
+    if String.IsNullOrWhiteSpace error then
+        renderSqlString "unknown"
+    else
+        renderSqlTruncatedString 3000 error
+
 // PostgreSQL LIKE operator escape
 let private buildEscapeSqlLike (strBuilder: StringBuilder) (str: string) =
     for c in str do

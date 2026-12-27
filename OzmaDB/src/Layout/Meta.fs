@@ -42,7 +42,7 @@ let private defaultIndexType = SQL.SQLName "btree"
 
 let primaryConstraintKey = "__primary"
 
-type private MetaBuilder(layout: Layout) =
+type private MetaBuilder(layout: Layout, mainFieldSearchIndexes: bool) =
     let compileRelatedExpr (expr: ResolvedFieldExpr) : SQL.ValueExpr =
         let (arguments, ret) =
             compileSingleFieldExpr defaultCompilationFlags layout relatedCompilationFlags emptyArguments expr
@@ -521,7 +521,7 @@ type private MetaBuilder(layout: Layout) =
 
         let makeMainSearchIndex () =
             // Build a trigram GIN index on root main field to accelerate generic text search.
-            if Option.isSome entity.Parent then
+            if not mainFieldSearchIndexes || Option.isSome entity.Parent then
                 None
             else
                 match entity.FindField entity.MainField with
@@ -641,6 +641,6 @@ type private MetaBuilder(layout: Layout) =
     member this.BuildLayoutMeta = buildLayoutMeta
 
 // Sub-layout allows one to build meta only for a part of
-let buildLayoutMeta (layout: Layout) (subLayout: Layout) : SQL.DatabaseMeta =
-    let builder = MetaBuilder(layout)
+let buildLayoutMeta (mainFieldSearchIndexes: bool) (layout: Layout) (subLayout: Layout) : SQL.DatabaseMeta =
+    let builder = MetaBuilder(layout, mainFieldSearchIndexes)
     builder.BuildLayoutMeta subLayout

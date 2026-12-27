@@ -9,6 +9,8 @@
   "ozmaDB": {
     "authAuthority": "https://keycloak-host/auth/realms/default",
     "allowAutoMark": true,
+    // Build a trigram index on every text main field.
+    // "mainFieldSearchIndexes": false,
     // "preload": "path/to/preload.json",
     // "redis": "redis-host:6379,password=password",
     // How long to trust the cached layout, permissions and user views before checking whether another replica
@@ -54,6 +56,7 @@
         "maxTimeoutMs": 15000,
         "maxRetries": 2,
         "retryBaseDelayMs": 200,
+        "maxResponseBytes": 10485760,
         "userAgent": "ozmadb/0.0"
       },
       "outbox": {
@@ -65,7 +68,15 @@
         "maxBodyBytes": 262144
       }
     },
+    "timeTriggersWorker": {
+      "maxRunTime": "00:10:00",
+      "maxAttempts": 100
+    },
     "outboxWorker": {
+      "callbackMaxRunTime": "00:10:00",
+      "shutdownGracePeriod": "00:00:20",
+      "maxParallelInstances": 16,
+      "maxIdlePollDelayMs": 5000,
       "pollDelayMs": 1000,
       "maxBatchPerConnection": 64
     }

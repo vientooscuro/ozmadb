@@ -132,7 +132,10 @@ type IContext =
     abstract member GetAnonymousView: bool -> string -> Task<PrefetchedUserView>
     abstract member GetAnonymousCommand: bool -> string -> Task<CompiledCommandExpr>
     abstract member ResolveAnonymousView: bool -> SchemaName option -> string -> Task<PrefetchedUserView>
+    // Events are written when the context is disposed, even if the transaction is rolled back.
     abstract member WriteEvent: EventEntry -> unit
+    // Forgets pending events. Used before a retry, which writes them again.
+    abstract member DiscardEvents: unit -> unit
     abstract member SetAPI: IOzmaDBAPI -> unit
     abstract member FindAction: ActionRef -> Result<ActionScript, exn> option
     abstract member FindTrigger: TriggerRef -> PreparedTrigger option

@@ -142,7 +142,12 @@ let private makeFunc (name : OzmaQLName) (exprs : ParsedFieldExpr array) (filter
         FEAggFunc (name, AEAll(exprs, [||]), filter)
     else
         match filter with
-        | None -> FEFunc (name, exprs)
+        | None ->
+            match Map.tryFind name globalArgumentFunctions with
+            | None -> FEFunc (name, exprs)
+            | Some argName when Array.isEmpty exprs ->
+                FERef { Ref = VRArgument (PGlobal argName); Path = [||]; AsRoot = false }
+            | Some _ -> failwithf "%O() expects no arguments" name
         | Some _ -> failwithf "FILTER clause is only supported for aggregate functions %O" name
 
 let private makeExtractFunc (name : OzmaQLName) (part : string) (expr : ParsedFieldExpr) : ParsedFieldExpr =
@@ -333,7 +338,7 @@ let private parseIntervalLiteral (value : string) : FieldValue =
 // Non-assoc doesn't work correctly in F#: https://github.com/fsprojects/FsLexYacc/issues/39
 %nonassoc IS
 %nonassoc EQ NOT_EQ LESS_EQ LESS GREATER GREATER_EQ
-%nonassoc IN LIKE ILIKE SIMILAR
+%nonassoc IN LIKE ILIKE SIMILAR BETWEEN
 %left LIKE_OP NOT_LIKE_OP ILIKE_OP NOT_ILIKE_OP MATCH_REGEX MATCH_REGEX_CI NOT_MATCH_REGEX NOT_MATCH_REGEX_CI CONCAT ARROW DOUBLE_ARROW
 %left PLUS MINUS
 %left MULTIPLY DIVIDE MOD
@@ -639,12 +644,9 @@ FromEntityName:
     |         { None }
     | AS Name { Some $2 }
 
-OnlyEntity:
-    |      { false }
-    | ONLY { true }
-
 FromEntity:
-    | OnlyEntity EntityRef FromEntityRole FromEntityName { { Ref = $2; Only = $1; AsRoot = $3; Alias = $4; Extra = ObjectMap.empty } }
+    | EntityRef FromEntityRole FromEntityName      { { Ref = $1; Only = false; AsRoot = $2; Alias = $3; Extra = ObjectMap.empty } }
+    | ONLY EntityRef FromEntityRole FromEntityName { { Ref = $2; Only = true; AsRoot = $3; Alias = $4; Extra = ObjectMap.empty } }
 
 FromTableExpr:
     | TableExpr SubSelectAlias { { Lateral = false; Expression = $1; Alias = $2 } }
@@ -652,6 +654,7 @@ FromTableExpr:
 
 TableExpr:
     | SelectWithParens                                      { TESelect $1 }
+    | Name ParenedExprList                                  { TETableFunc ($1, $2) }
     | DOMAIN OF LinkedFieldRef DomainExprInfo               { TEDomain ($3, $4) }
     | DOMAIN OF FIELD Name DOT Name DomainExprInfo          { TEFieldDomain ({ Schema = None; Name = $4 }, $6, $7) }
     | DOMAIN OF FIELD Name DOT Name DOT Name DomainExprInfo { TEFieldDomain ({ Schema = Some $4; Name = $6 }, $8, $9) }
@@ -858,7 +861,7 @@ FieldExprMisc:
     | Value                                     { FEValue $1 }
     | Name ParenedExprList OVER WindowClause    { makeWindowFunc $1 $2 $4 }
     | Name LEFT_PAREN ID FROM FieldExpr RIGHT_PAREN { makeExtractFunc $1 $3 $5 }
-    | Name LEFT_PAREN ExprList ORDER BY WindowOrderByList RIGHT_PAREN OptAggFilter { makeAggFunc $1 (AEAll($3, List.toArray $6)) $8 }
+    | Name LEFT_PAREN ExprList SortClause RIGHT_PAREN OptAggFilter { makeAggFunc $1 (AEAll($3, $4)) $6 }
     | Name ParenedExprList OptAggFilter         { makeFunc $1 $2 $3 }
     | Name LEFT_PAREN AggFuncArgs RIGHT_PAREN OptAggFilter { makeAggFunc $1 $3 $5 }
     // Special case for supporting `lest` SQL function.
@@ -870,29 +873,15 @@ FieldExprMisc:
     | LEFT_PAREN FieldExpr RIGHT_PAREN          { $2 }
 
 WindowClause:
-    | LEFT_PAREN WindowPartitionBy WindowOrderBy RIGHT_PAREN { { PartitionBy = $2; OrderBy = $3 } }
+    | LEFT_PAREN WindowPartitionBy OptSortClause RIGHT_PAREN { { PartitionBy = $2; OrderBy = $3 } }
 
 WindowPartitionBy:
     |                             { [||] }
     | PARTITION BY NonEmptyExprList { $3 }
 
-WindowOrderBy:
-    |                        { [||] }
-    | ORDER BY WindowOrderByList { List.toArray $3 }
-
-WindowOrderByList:
-    | WindowOrderByExpr                         { [$1] }
-    | WindowOrderByExpr COMMA                   { [$1] }
-    | WindowOrderByExpr COMMA WindowOrderByList { $1 :: $3 }
-
-WindowOrderByExpr:
-    | FieldExpr SortOrder NullsOrder { ({ Expr = $1; Order = $2; Nulls = $3 } : WindowOrderColumn<EntityRef, LinkedFieldRef>) }
-
 AggFuncArgs:
-    | ALL ExprList                     { AEAll($2, [||]) }
-    | ALL ExprList ORDER BY WindowOrderByList { AEAll($2, List.toArray $5) }
-    | DISTINCT FieldExpr               { AEDistinct($2, [||]) }
-    | DISTINCT FieldExpr ORDER BY WindowOrderByList { AEDistinct($2, List.toArray $5) }
+    | ALL ExprList OptSortClause       { AEAll($2, $3) }
+    | DISTINCT FieldExpr OptSortClause { AEDistinct($2, $3) }
     | MULTIPLY                         { AEStar }
 
 OptAggFilter:
@@ -1040,11 +1029,17 @@ EnumList:
 
 // We allow some keywords that can't appear near a name as names.
 Name:
-    | ID      { OzmaQLName $1 }
-    | ACTION  { OzmaQLName "action" }
-    | CASCADE { OzmaQLName "cascade" }
-    | TYPE    { OzmaQLName "type" }
-    | FIELD   { OzmaQLName "field" }
+    | ID        { OzmaQLName $1 }
+    | ACTION    { OzmaQLName "action" }
+    | CASCADE   { OzmaQLName "cascade" }
+    | TYPE      { OzmaQLName "type" }
+    | FIELD     { OzmaQLName "field" }
+    | FILTER    { OzmaQLName "filter" }
+    | OVER      { OzmaQLName "over" }
+    | PARTITION { OzmaQLName "partition" }
+    | EXISTS    { OzmaQLName "exists" }
+    | BETWEEN   { OzmaQLName "between" }
+    | CROSS     { OzmaQLName "cross" }
 
 IndexOpClass:
     |      { None }

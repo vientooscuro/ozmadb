@@ -7,78 +7,6 @@ type QueryChunk =
       Limit: ValueExpr option
       Where: ValueExpr option }
 
-// Build a map from output column alias -> its expression for a list of SELECT columns.
-// Only includes named SCExpr columns (SCAll is ignored — we can't know what columns it expands to).
-let private buildAliasMap (cols: SelectedColumn[]) : Map<ColumnName, ValueExpr> =
-    cols
-    |> Array.choose (function
-        | SCExpr(Some alias, expr) -> Some(alias, expr)
-        | _ -> None)
-    |> Map.ofArray
-
-// Returns true if the expression contains any aggregate function call.
-let rec private containsAggregate (expr: ValueExpr) : bool =
-    match expr with
-    | VEAggFunc _ -> true
-    | VEValue _
-    | VEColumn _
-    | VEPlaceholder _ -> false
-    | VENot e -> containsAggregate e
-    | VEAnd(a, b)
-    | VEOr(a, b)
-    | VEBinaryOp(a, _, b)
-    | VEDistinct(a, b)
-    | VENotDistinct(a, b)
-    | VEAny(a, _, b)
-    | VEAll(a, _, b)
-    | VEArrayIndex(a, b)
-    | VESimilarTo(a, b)
-    | VENotSimilarTo(a, b) -> containsAggregate a || containsAggregate b
-    | VEIn(e, vals)
-    | VENotIn(e, vals) -> containsAggregate e || Array.exists containsAggregate vals
-    | VEBetween(a, b, c)
-    | VENotBetween(a, b, c) -> containsAggregate a || containsAggregate b || containsAggregate c
-    | VEIsNull e
-    | VEIsNotNull e
-    | VECast(e, _) -> containsAggregate e
-    | VEInQuery(e, _)
-    | VENotInQuery(e, _) -> containsAggregate e
-    | VESpecialFunc(_, args)
-    | VEFunc(_, args)
-    | VEArray args -> Array.exists containsAggregate args
-    | VEWindowFunc(_, args, _) -> Array.exists containsAggregate args
-    | VECase(cases, def) ->
-        Array.exists (fun (cond, res) -> containsAggregate cond || containsAggregate res) cases
-        || Option.exists containsAggregate def
-    | VEExists _
-    | VESubquery _ -> false // subqueries have their own scope
-
-// Attempt to expand alias references in a ValueExpr using the provided alias->expr map.
-// Returns None if expansion fails (alias maps to an aggregate).
-// Unknown aliases (not in the map) are left as-is — they may be real base table column names.
-let private tryExpandAliases (aliasMap: Map<ColumnName, ValueExpr>) (expr: ValueExpr) : ValueExpr option =
-    let mutable failed = false
-
-    let mapper =
-        { idValueExprGenericMapper with
-            ColumnReference =
-                fun col ->
-                    match col.Table with
-                    | None ->
-                        match Map.tryFind col.Name aliasMap with
-                        | Some replacement when not (containsAggregate replacement) -> replacement
-                        | Some _ ->
-                            // Alias maps to an aggregate — cannot push down.
-                            failed <- true
-                            VEValue VNull // placeholder, won't be used
-                        | None ->
-                            // Unknown alias — keep as-is.
-                            VEColumn col
-                    | Some _ -> VEColumn col }
-
-    let result = genericMapValueExpr mapper expr
-    if failed then None else Some result
-
 let emptyQueryChunk =
     { Offset = None
       Limit = None
@@ -148,72 +76,53 @@ type private ChunkApplier(chunk: QueryChunk) =
                 { setOp with
                     OrderLimit = applyToOrderLimit chunk setOp.OrderLimit }
 
-    // Try to push the chunk WHERE condition directly into the inner SSelect query,
-    // expanding SELECT column aliases in the WHERE expression.
-    // This allows PostgreSQL to use indexes on the base tables instead of filtering
-    // a materialised subquery result.
-    //
-    // Safe only when the inner query:
-    //   - is a plain SSelect (not a set operation or VALUES)
-    //   - has no DISTINCT (DISTINCT filters duplicates after projection; WHERE before projection changes semantics)
-    //   - has no GROUP BY (chunk WHERE might reference aggregated column aliases)
-    //   - has no existing LIMIT/OFFSET (if inner already has LIMIT, pushing WHERE inside changes result set)
-    let tryPushdownWhere (where: ValueExpr) (select: SelectExpr) : SelectExpr option =
-        match select.Tree with
-        | SSelect inner when
-            not inner.Distinct
-            && Array.isEmpty inner.GroupBy
-            && inner.OrderLimit.Limit.IsNone
-            && inner.OrderLimit.Offset.IsNone
-            ->
-            let aliasMap = buildAliasMap inner.Columns
-
-            match tryExpandAliases aliasMap where with
-            | None -> None
-            | Some expandedWhere ->
-                // Merge with any existing WHERE using AND.
-                let mergedWhere =
-                    match inner.Where with
-                    | None -> expandedWhere
-                    | Some existing -> VEAnd(existing, expandedWhere)
-
-                let newTree =
-                    SSelect
-                        { inner with
-                            Where = Some mergedWhere
-                            OrderLimit = applyToOrderLimit chunk inner.OrderLimit }
-
-                Some { select with Tree = newTree }
-        | _ -> None
-
     let applySelectExpr (select: SelectExpr) : SelectExpr =
         match chunk.Where with
         | None ->
             { select with
                 Tree = applyLimitSelectTreeExpr select.Tree }
         | Some where ->
-            // First attempt: push WHERE directly into the inner query.
-            match tryPushdownWhere where select with
-            | Some pushed -> pushed
-            | None ->
-                // Fallback: wrap in outer SELECT with restrictions and limits.
-                let fromAlias: TableAlias =
-                    { Name = SQLName "inner"
-                      Columns = None }
+            // We need to create an outer SELECT with restrictions and its own limits.
+            let fromAlias =
+                { Name = SQLName "inner"
+                  Columns = None }
 
-                let tableExpr = subSelectExpr fromAlias select
+            let tableExpr = subSelectExpr fromAlias select
 
-                let outerSelect =
-                    { emptySingleSelectExpr with
-                        Columns = [| SCAll None |]
-                        From = Some <| FTableExpr tableExpr
-                        Where = Some where
-                        OrderLimit = applyToOrderLimit chunk emptyOrderLimitClause }
+            let outerSelect =
+                { emptySingleSelectExpr with
+                    Columns = [| SCAll None |]
+                    From = Some <| FTableExpr tableExpr
+                    Where = Some where
+                    OrderLimit = applyToOrderLimit chunk emptyOrderLimitClause }
 
-                selectExpr (SSelect outerSelect)
+            selectExpr (SSelect outerSelect)
 
     member this.ApplySelectExpr select = applySelectExpr select
 
 let selectExprChunk (chunk: QueryChunk) (select: SelectExpr) : SelectExpr =
     let applier = ChunkApplier chunk
     applier.ApplySelectExpr select
+
+// Sorting only matters for the set of rows when there is a limit.
+let private dropOrderWithoutLimit (orderLimit: OrderLimitClause) =
+    if Option.isNone orderLimit.Limit && Option.isNone orderLimit.Offset then
+        emptyOrderLimitClause
+    else
+        orderLimit
+
+// The same rows, but in any order.
+let unorderedSelectExpr (select: SelectExpr) : SelectExpr =
+    let tree =
+        match select.Tree with
+        | SSelect sel ->
+            SSelect
+                { sel with
+                    OrderLimit = dropOrderWithoutLimit sel.OrderLimit }
+        | SSetOp setOp ->
+            SSetOp
+                { setOp with
+                    OrderLimit = dropOrderWithoutLimit setOp.OrderLimit }
+        | SValues _ as values -> values
+
+    { select with Tree = tree }

@@ -79,8 +79,7 @@ let private loadPgFunctions
     : Task<SQL.PgFunctions> =
     task {
         use pg = createPgCatalogContext transaction
-        let! procs = pg.GetPgCatalogFunctions(cancellationToken)
-        let! safeFunctions = pg.GetSafePgCatalogFunctionNames(cancellationToken)
+        let! catalog = pg.GetPgCatalogFunctions(cancellationToken)
 
         let! userFunctions =
             transaction.System.UserFunctions
@@ -89,9 +88,9 @@ let private loadPgFunctions
                 .ToListAsync(cancellationToken)
 
         let functions: SQL.PgFunctions =
-            { Signatures = SQL.buildPgCatalogFunctions procs
+            { Signatures = SQL.buildPgCatalogFunctions catalog.Functions
               // User functions are registered by an administrator to be called from queries.
-              Unprivileged = Seq.append safeFunctions userFunctions |> Seq.map SQL.SQLName |> Set.ofSeq }
+              Unprivileged = Seq.append catalog.SafeNames userFunctions |> Seq.map SQL.SQLName |> Set.ofSeq }
 
         return functions
     }
@@ -166,11 +165,14 @@ let instanceIsInitialized (conn: DatabaseTransaction) =
         return stateCount > 0
     }
 
+let private maxPendingEvents = 1000
+
 [<NoEquality; NoComparison>]
 type ContextCacheParams =
     { LoggerFactory: ILoggerFactory
       // Whether to allow automatically marking objects as broken.
       AllowAutoMark: bool
+      MainFieldSearchIndexes: bool
       Preload: HashedPreload
       ConnectionString: string
       // How long to trust a previously read state version before checking the database again. Verifying it
@@ -238,7 +240,15 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
         anonymousViewsCache.Clear()
         anonymousCommandsCache.Clear()
 
-    let currentDatabaseVersion = sprintf "%O %s" assemblyId cacheParams.Preload.Hash
+    // A change of settings which affect the database structure has to run the migration too.
+    let currentDatabaseVersion =
+        let indexesStr =
+            if cacheParams.MainFieldSearchIndexes then
+                " indexes"
+            else
+                ""
+
+        sprintf "%O %s%s" assemblyId cacheParams.Preload.Hash indexesStr
 
     let mutable jsRuntimeParams = noJSRuntimeLimits
 
@@ -386,6 +396,10 @@ for insert into
             let idx = query.IndexOf(marker, StringComparison.Ordinal)
 
             if idx < 0 then
+                logger.LogWarning(
+                    "Can't add lists of user functions and types to admin.schema_form, add admin.user_functions_table and admin.user_types_table manually"
+                )
+
                 query
             else
                 query.Insert(idx, schemaFormInsertionBlock)
@@ -401,35 +415,26 @@ for insert into
         | Some _ -> views
         | None -> Map.add key { AllowBroken = false; Query = query } views
 
-    let upgradeSystemAdminViews (views: SourceUserViews) : SourceUserViews =
+    // Applied after generators, which replace all views of the schema. The result is saved to the database.
+    let upgradeSystemAdminViews (views: GeneratedUserViews) : GeneratedUserViews =
         let adminName = OzmaQLName "admin"
+        let schemaFormName = OzmaQLName "schema_form"
 
         match Map.tryFind adminName views.Schemas with
-        | None -> views
-        | Some adminSchema ->
-            let schemaFormName = OzmaQLName "schema_form"
+        | Some(Ok adminSchema) ->
+            let upgradeSchemaForm (schemaForm: SourceUserView) =
+                { schemaForm with
+                    Query = ensureSchemaFormLists schemaForm.Query }
 
-            let viewsWithTables =
+            let upgradedViews =
                 adminSchema.UserViews
                 |> upsertBuiltinViewIfMissing "user_functions_table" userFunctionsTableQuery
                 |> upsertBuiltinViewIfMissing "user_types_table" userTypesTableQuery
-
-            let upgradedViews =
-                match Map.tryFind schemaFormName viewsWithTables with
-                | None -> viewsWithTables
-                | Some schemaForm ->
-                    let upgradedSchemaForm =
-                        { schemaForm with
-                            Query = ensureSchemaFormLists schemaForm.Query }
-
-                    Map.add schemaFormName upgradedSchemaForm viewsWithTables
-
-            let upgradedSchema =
-                { adminSchema with
-                    UserViews = upgradedViews }
+                |> Map.change schemaFormName (Option.map upgradeSchemaForm)
 
             { views with
-                Schemas = Map.add adminName upgradedSchema views.Schemas }
+                Schemas = Map.add adminName (Ok { UserViews = upgradedViews }) views.Schemas }
+        | _ -> views
 
     let filterUserLayout (layout: Layout) : Layout =
         { Schemas = filterUserSchemas preload layout.Schemas
@@ -567,11 +572,10 @@ for insert into
                     task {
                         try
                             let systemViews = preloadUserViews preload
-                            let! sourceViewsRaw = buildSchemaUserViews transaction.System None cancellationToken
-                            let sourceViewsRaw = upgradeSystemAdminViews sourceViewsRaw
+                            let! sourceViews = buildSchemaUserViews transaction.System None cancellationToken
 
                             let sourceViews =
-                                { Schemas = Map.union systemViews.Schemas sourceViewsRaw.Schemas }: SourceUserViews
+                                { Schemas = Map.union systemViews.Schemas sourceViews.Schemas }: SourceUserViews
 
                             let! sourceModules = buildSchemaModules transaction.System None cancellationToken
                             let modules = resolveModules layout sourceModules true
@@ -605,6 +609,7 @@ for insert into
 
                             let generatedViews =
                                 generateUserViews jsEngine layout mergedTriggers true sourceViews cancellationToken
+                                |> upgradeSystemAdminViews
 
                             let sourceViews = generatedUserViewsSource sourceViews generatedViews
                             let! userViewsUpdate = updateUserViews transaction.System sourceViews cancellationToken
@@ -800,6 +805,7 @@ for insert into
                                 initialMigratePreload
                                     logger
                                     cacheParams.AllowAutoMark
+                                    cacheParams.MainFieldSearchIndexes
                                     preload
                                     transaction
                                     cancellationToken
@@ -833,8 +839,7 @@ for insert into
                         let triggers = resolveTriggers layout false sourceTriggers
                         let mergedTriggers = mergeTriggers layout triggers
 
-                        let! sourceUvsRaw = buildSchemaUserViews transaction.System None cancellationToken
-                        let sourceUvs = upgradeSystemAdminViews sourceUvsRaw
+                        let! sourceUvs = buildSchemaUserViews transaction.System None cancellationToken
 
                         let! sourceAttrs = buildSchemaAttributes transaction.System None cancellationToken
                         let parsedAttrs = parseAttributes false sourceAttrs
@@ -1119,6 +1124,13 @@ for insert into
                 let mutable cancellationToken = initialCancellationToken
                 let mutable commitCancellationToken = initialCancellationToken
                 let mutable hasExternalEffects = false
+                let pendingEvents = System.Collections.Generic.List<EventEntry>()
+
+                let flushEvents () =
+                    for event in pendingEvents do
+                        cacheParams.EventLogger.WriteEvent(cacheParams.ConnectionString, event)
+
+                    pendingEvents.Clear()
 
                 // `oldState` may be stale, and DDL must not be planned from it then. `FOR UPDATE` also raises a
                 // serialization error if the version was changed after our snapshot; either way the whole request
@@ -1181,33 +1193,30 @@ for insert into
                             if forceAllowBroken then
                                 do! checkBrokenLayout logger true preload transaction layout cancellationToken
 
+                            let! userDefinedDDL =
+                                task {
+                                    try
+                                        return! loadUserDefinedDDL transaction cancellationToken
+                                    with e ->
+                                        return
+                                            raise
+                                            <| ContextException(
+                                                GEMigration(
+                                                    "Failed to load user-defined DDL registry: " + fullUserMessage e
+                                                ),
+                                                e
+                                            )
+                                }
+
                             // Apply user-defined DDL prelude before migration so dependent schema operations can succeed.
-                            try
-                                do! applyUserDefinedDDL transaction cancellationToken
-                            with e ->
-                                raise
-                                <| ContextException(
-                                    GEMigration(
-                                        "Failed to apply user-defined DDL (pre-migration): " + fullUserMessage e
-                                    ),
-                                    e
-                                )
+                            // It may itself depend on the migration, so failures only matter after it.
+                            do! tryApplyUserDefinedDDL logger transaction userDefinedDDL cancellationToken
 
                             // Actually migrate.
                             let (newAssertions, wantedLayoutMeta) =
-                                buildFullLayoutMeta layout (filterUserLayout layout)
+                                buildFullLayoutMeta cacheParams.MainFieldSearchIndexes layout (filterUserLayout layout)
 
-                            let! protectedFunctions =
-                                try
-                                    getProtectedUserFunctions transaction cancellationToken
-                                with e ->
-                                    raise
-                                    <| ContextException(
-                                        GEMigration(
-                                            "Failed to load user-defined function registry: " + fullUserMessage e
-                                        ),
-                                        e
-                                    )
+                            let protectedFunctions = getProtectedUserFunctions userDefinedDDL
 
                             let migration =
                                 planDatabaseMigration oldState.Context.UserMeta wantedLayoutMeta
@@ -1227,7 +1236,7 @@ for insert into
 
                             // Re-apply user-defined registry after migration to keep DDL in sync.
                             try
-                                do! applyUserDefinedDDL transaction cancellationToken
+                                do! applyUserDefinedDDL transaction userDefinedDDL cancellationToken
                             with e ->
                                 raise
                                 <| ContextException(
@@ -1347,15 +1356,9 @@ for insert into
                                         preparedTriggers
                                         cancellationToken
 
-                            let! sourceUserViewsRaw = buildSchemaUserViews transaction.System None cancellationToken
-                            let sourceUserViews = upgradeSystemAdminViews sourceUserViewsRaw
+                            let! sourceUserViews = buildSchemaUserViews transaction.System None cancellationToken
 
-                            let currentSystemViews = filterSystemViews sourceUserViews
-
-                            let expectedSystemViews =
-                                oldState.Context.SystemViews |> upgradeSystemAdminViews |> filterSystemViews
-
-                            if currentSystemViews <> expectedSystemViews then
+                            if filterSystemViews sourceUserViews <> oldState.Context.SystemViews then
                                 raise <| ContextException(GEMigration("Cannot modify preloaded user views"))
 
                             logger.LogInformation("Updating generated user views")
@@ -1369,6 +1372,7 @@ for insert into
                                         forceAllowBroken
                                         sourceUserViews
                                         cancellationToken
+                                    |> upgradeSystemAdminViews
                                 with :? UserViewGenerateException as e ->
                                     raise
                                     <| ContextException(
@@ -1492,8 +1496,6 @@ for insert into
                                             ignore <| setters.SetProperty((fun x -> x.Value), string newVersion)),
                                         cancellationToken
                                     )
-
-                            let! pgFunctions = loadPgFunctions transaction cancellationToken
 
                             try
                                 let! _ = transaction.Commit(cancellationToken)
@@ -1626,10 +1628,11 @@ for insert into
                             OzmaDB.Metrics.anonymousViewCacheHit ()
 
                         if not isPrivileged && ret.UserView.UserView.Resolved.Privileged then
-                            // Just to throw the exception properly.
-                            createNew query |> ignore
-
-                        return ret.UserView
+                            // Throws the exception with a proper explanation.
+                            let! unprivileged = createNew query
+                            return unprivileged.UserView
+                        else
+                            return ret.UserView
                     }
 
                 let getAnonymousCommand (isPrivileged: bool) (query: string) : Task<CompiledCommandExpr> =
@@ -1650,10 +1653,11 @@ for insert into
                         let! ret = anonymousCommandsIndex.GetItem(query, ItemCreator(createNew))
 
                         if not isPrivileged && ret.Privileged then
-                            // Just to throw the exception properly.
-                            createNew query |> ignore
-
-                        return ret.Command
+                            // Throws the exception with a proper explanation.
+                            let! unprivileged = createNew query
+                            return unprivileged.Command
+                        else
+                            return ret.Command
                     }
 
 
@@ -1773,7 +1777,13 @@ for insert into
                             resolveAnonymousView isPrivileged homeSchema query
 
                         member this.WriteEvent event =
-                            cacheParams.EventLogger.WriteEvent(cacheParams.ConnectionString, event)
+                            pendingEvents.Add(event)
+
+                            // Bounds the memory used by a long job.
+                            if pendingEvents.Count >= maxPendingEvents then
+                                flushEvents ()
+
+                        member this.DiscardEvents() = pendingEvents.Clear()
 
                         member this.SetAPI api = setAPI api
 
@@ -1785,6 +1795,8 @@ for insert into
 
                         member this.Dispose() =
                             if not isDisposed then
+                                flushEvents ()
+
                                 if jsEngine.IsValueCreated then
                                     jsEngine.Value.ResetAPI()
 
@@ -1798,6 +1810,8 @@ for insert into
                         member this.DisposeAsync() =
                             task {
                                 if not isDisposed then
+                                    flushEvents ()
+
                                     if jsEngine.IsValueCreated then
                                         jsEngine.Value.ResetAPI()
 

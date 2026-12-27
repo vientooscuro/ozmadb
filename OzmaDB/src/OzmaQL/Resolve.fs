@@ -2170,26 +2170,6 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
 
         (refInfo, newRef)
 
-    let resolveLimitFieldExpr (expr: ParsedFieldExpr) : ResolvedFieldExpr =
-        let resolveRef: LinkedFieldRef -> LinkedBoundFieldRef =
-            function
-            | { Ref = VRArgument name; Path = [||] } as ref ->
-                let argInfo = getArgument name
-                { Ref = ref; Extra = ObjectMap.empty }
-            | ref -> raisef QueryResolveException "Invalid reference in LIMIT or OFFSET: %O" ref
-
-        let voidSubEntity field subEntity =
-            raisef QueryResolveException "Forbidden type assertion in LIMIT or OFFSET"
-
-        let mapper =
-            { onlyFieldExprMapper resolveRef with
-                SubEntity = voidSubEntity }
-
-        try
-            mapFieldExpr mapper expr
-        with :? UnexpectedExprException as e ->
-            raisefWithInner QueryResolveException e ""
-
     let resolveMyEntityRef = resolveEntityRef callbacks.HomeSchema
     let resolveMyFieldType = resolveFieldType layout callbacks.HomeSchema false
 
@@ -2200,10 +2180,6 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
             raisef QueryResolveException "Referenced user view not found: %O" fullRef
 
         relaxEntityRef fullRef
-
-    let requestLinesNumberFunction = OzmaQLName "request_lines_number"
-    let currentThemeFunction = OzmaQLName "current_theme"
-    let nowFunction = OzmaQLName "now"
 
     let resolveFieldValue: FieldValue -> FieldValue =
         function
@@ -2225,19 +2201,44 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
 
         let isUnprivileged =
             name = requestLinesNumberFunction
-            || name = currentThemeFunction
-            || name = nowFunction
             || Set.contains name syntaxFunctions
             || Map.containsKey name allowedTableFunctions
             || Map.containsKey name allowedAggregateFunctions
             || Map.containsKey sqlName SQL.sqlKnownFunctions
             || Set.contains sqlName pgFunctions.Unprivileged
 
+        if SQL.isDangerousFunction sqlName then
+            raisef QueryResolveException "Function %O is not allowed" name
+
         if not isUnprivileged then
             if not resolveFlags.AnyFunction then
                 raisef QueryResolveException "Function %O is not allowed in non-privileged queries" name
 
             isPrivileged <- true
+
+    let resolveLimitFieldExpr (expr: ParsedFieldExpr) : ResolvedFieldExpr =
+        let resolveRef: LinkedFieldRef -> LinkedBoundFieldRef =
+            function
+            | { Ref = VRArgument name; Path = [||] } as ref ->
+                let argInfo = getArgument name
+                { Ref = ref; Extra = ObjectMap.empty }
+            | ref -> raisef QueryResolveException "Invalid reference in LIMIT or OFFSET: %O" ref
+
+        let voidSubEntity field subEntity =
+            raisef QueryResolveException "Forbidden type assertion in LIMIT or OFFSET"
+
+        let mapper =
+            { onlyFieldExprMapper resolveRef with
+                SubEntity = voidSubEntity
+                Function =
+                    fun name ->
+                        checkFunctionAllowed name
+                        name }
+
+        try
+            mapFieldExpr mapper expr
+        with :? UnexpectedExprException as e ->
+            raisefWithInner QueryResolveException e ""
 
     let rec tryInferResolvedFieldExprType (expr: ResolvedFieldExpr) : ResolvedFieldType option =
         match expr with
@@ -2253,41 +2254,24 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
         | FEFunc(name, args) ->
             if name = requestLinesNumberFunction && Array.isEmpty args then
                 Some(FTScalar SFTInt)
-            else if name = currentThemeFunction && Array.isEmpty args then
-                Some(FTScalar SFTString)
-            else if name = nowFunction && Array.isEmpty args then
-                Some(FTScalar SFTDateTime)
             else
-                let sqlName = SQL.SQLName <| string name
-
-                let sqlArgs =
-                    args
-                    |> Array.map (fun arg -> tryInferResolvedFieldExprType arg |> Option.map compileFieldType)
-
-                match Map.tryFind sqlName SQL.sqlKnownFunctions with
-                | Some overloads ->
-                    match SQL.findFunctionOverloads overloads sqlArgs with
-                    | None -> None
-                    | Some(_, ret) -> Some <| decompileFieldType ret
-                | None ->
-                    match Map.tryFind sqlName pgFunctions.Signatures with
-                    | Some overloads ->
-                        match SQL.findFunctionOverloads overloads sqlArgs with
-                        | None -> None
-                        | Some(_, ret) -> Some <| decompileFieldType ret
-                    | None -> None
-        | FEWindowFunc(name, args, _) ->
-            match Map.tryFind (SQL.SQLName <| string name) SQL.sqlKnownFunctions with
-            | Some overloads ->
-                let sqlArgs =
-                    args
-                    |> Array.map (fun arg -> tryInferResolvedFieldExprType arg |> Option.map compileFieldType)
-
-                match SQL.findFunctionOverloads overloads sqlArgs with
-                | None -> None
-                | Some(_, ret) -> Some <| decompileFieldType ret
-            | None -> None
+                inferFunctionType name args
+        | FEWindowFunc(name, args, _) -> inferFunctionType name args
         | _ -> None
+
+    and inferFunctionType (name: FunctionName) (args: ResolvedFieldExpr[]) : ResolvedFieldType option =
+        let sqlName = SQL.SQLName <| string name
+
+        let sqlArgs =
+            Array.map (tryInferResolvedFieldExprType >> Option.map compileFieldType) args
+
+        SQL.tryFunctionReturnType SQL.sqlKnownFunctions sqlName sqlArgs
+        |> Option.orElseWith (fun () -> SQL.tryFunctionReturnType pgFunctions.Signatures sqlName sqlArgs)
+        |> Option.bind (function
+            // OzmaQL has no such types.
+            | SQL.VTScalar(SQL.STBigInt | SQL.STRegclass | SQL.STLocalDateTime)
+            | SQL.VTArray(SQL.STBigInt | SQL.STRegclass | SQL.STLocalDateTime) -> None
+            | typ -> Some <| decompileFieldType typ)
 
     let applyAlias (alias: EntityAlias) (results: SubqueryFields) : SubqueryFields =
         checkName alias.Name
@@ -2304,54 +2288,63 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
 
             renameFields fieldNames results
 
-    let rewriteSingleResultSetFunctionSelect (query: ParsedSingleSelectExpr) : ParsedSingleSelectExpr =
-        let isSimpleSelectWithoutClauses =
-            not query.Distinct
-            && Option.isNone query.From
-            && Option.isNone query.Where
-            && Array.isEmpty query.GroupBy
-            && Array.isEmpty query.OrderLimit.OrderBy
-            && Option.isNone query.OrderLimit.Limit
-            && Option.isNone query.OrderLimit.Offset
+    // `SELECT generate_series(...)` without other clauses.
+    let (|SetFunctionSelect|_|) (query: ParsedSingleSelectExpr) =
+        match query with
+        | { Distinct = false
+            From = None
+            Where = None
+            GroupBy = [||]
+            OrderLimit = { OrderBy = [||]
+                           Limit = None
+                           Offset = None }
+            Results = [| QRExpr({ Result = FEFunc(funcName, args) } as col) |] } when
+            Map.containsKey funcName allowedTableFunctions
             && Map.isEmpty query.Attributes
+            && Map.isEmpty col.Attributes
+            ->
+            Some(col, funcName, args)
+        | _ -> None
 
-        if not isSimpleSelectWithoutClauses then
-            query
-        else
-            match query.Results with
-            | [| QRExpr({ Alias = outAlias
-                          Attributes = attrs
-                          Result = FEFunc(funcName, args) } as col) |] when
-                Map.containsKey funcName allowedTableFunctions && Map.isEmpty attrs
-                ->
-                let outName = Option.defaultValue funcName outAlias
-                let sourceAlias = OzmaQLName "__setfn"
-                let sourceEntity = { Schema = None; Name = sourceAlias }: EntityRef
+    // As in SQL, functions in FROM can always refer to the previous FROM items.
+    let isTableFunction: ParsedTableExpr -> bool =
+        function
+        | TETableFunc _
+        | TESelect { CTEs = None
+                     Tree = SSelect(SetFunctionSelect _) } -> true
+        | _ -> false
 
-                let sourceField =
-                    { Entity = Some sourceEntity
-                      Name = outName }
-                    : FieldRef
+    let rewriteSingleResultSetFunctionSelect (query: ParsedSingleSelectExpr) : ParsedSingleSelectExpr =
+        match query with
+        | SetFunctionSelect(col, funcName, args) ->
+            let outName = Option.defaultValue funcName col.Alias
+            let sourceAlias = OzmaQLName "__setfn"
+            let sourceEntity = { Schema = None; Name = sourceAlias }: EntityRef
 
-                let sourceRef: LinkedFieldRef =
-                    { Ref = VRColumn sourceField
-                      Path = [||]
-                      AsRoot = false }
+            let sourceField =
+                { Entity = Some sourceEntity
+                  Name = outName }
+                : FieldRef
 
-                let rewrittenCol = { col with Result = FERef sourceRef }
+            let sourceRef: LinkedFieldRef =
+                { Ref = VRColumn sourceField
+                  Path = [||]
+                  AsRoot = false }
 
-                let rewrittenFrom: ParsedFromExpr =
-                    FTableExpr
-                        { Alias =
-                            { Name = sourceAlias
-                              Fields = Some [| outName |] }
-                          Lateral = false
-                          Expression = TETableFunc(funcName, args) }
+            let rewrittenCol = { col with Result = FERef sourceRef }
 
-                { query with
-                    Results = [| QRExpr rewrittenCol |]
-                    From = Some rewrittenFrom }
-            | _ -> query
+            let rewrittenFrom: ParsedFromExpr =
+                FTableExpr
+                    { Alias =
+                        { Name = sourceAlias
+                          Fields = Some [| outName |] }
+                      Lateral = false
+                      Expression = TETableFunc(funcName, args) }
+
+            { query with
+                Results = [| QRExpr rewrittenCol |]
+                From = Some rewrittenFrom }
+        | _ -> query
 
     let fromEntityMapping (ctx: Context) (isInner: bool) (entity: ParsedFromEntity) : FromEntityMappingInfo =
         let fromEntityId = nextFromEntityId ()
@@ -2968,7 +2961,11 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                 checkFunctionAllowed name
                 let newArgs = Array.map (traverse outerTypeCtxs >> snd) args
 
-                if name = currentThemeFunction || name = nowFunction then
+                // Known only after the query is run, so it is never constant.
+                if name = requestLinesNumberFunction then
+                    if ctx.NoArguments then
+                        raisef QueryResolveException "%O() is not allowed here" name
+
                     exprInfo <-
                         { exprInfo with
                             Flags =
@@ -2986,24 +2983,8 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                                 HasAggregates = true } }
 
                 let newArgs = Array.map (traverse outerTypeCtxs >> snd) args
-                let newPartitionBy = Array.map (traverse outerTypeCtxs >> snd) window.PartitionBy
-
-                let newOrderBy =
-                    Array.map
-                        (fun (ord: WindowOrderColumn<EntityRef, LinkedFieldRef>) ->
-                            { Expr = traverse outerTypeCtxs ord.Expr |> snd
-                              Order = ord.Order
-                              Nulls = ord.Nulls }
-                            : WindowOrderColumn<EntityRef, LinkedBoundFieldRef>)
-                        window.OrderBy
-
-                (emptyCondTypeContexts,
-                 FEWindowFunc(
-                     name,
-                     newArgs,
-                     { PartitionBy = newPartitionBy
-                       OrderBy = newOrderBy }
-                 ))
+                let newWindow = mapWindowClause (traverse outerTypeCtxs >> snd) window
+                (emptyCondTypeContexts, FEWindowFunc(name, newArgs, newWindow))
             | FEAggFunc(name, args, filter) ->
                 exprInfo <-
                     { exprInfo with
@@ -3458,7 +3439,8 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
 
             (fromInfo, FEntity newEntity)
         | FTableExpr tab ->
-            let localCtx = if tab.Lateral then addFromToContext fromInfo ctx else ctx
+            let isLateral = tab.Lateral || isTableFunction tab.Expression
+            let localCtx = if isLateral then addFromToContext fromInfo ctx else ctx
             let fromEntityId = nextFromEntityId ()
 
             let (fromInfo, newExpr) =
@@ -3494,8 +3476,6 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                 | TETableFunc(funcName, args) ->
                     checkFunctionAllowed funcName
 
-                    let sqlFuncName = SQL.SQLName <| string funcName
-
                     let mutable argsInfo = emptySubqueryExprInfo
 
                     let newArgs =
@@ -3522,22 +3502,14 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                                 "Table function alias must define exactly one column, got %i"
                                 (Array.length fields)
 
-                    let returnType =
-                        let sqlArgs =
-                            newArgs
-                            |> Array.map (fun arg -> tryInferResolvedFieldExprType arg |> Option.map compileFieldType)
+                    let returnType = inferFunctionType funcName newArgs
 
-                        match Map.tryFind sqlFuncName SQL.sqlKnownFunctions with
-                        | None -> None
-                        | Some overloads ->
-                            match SQL.findFunctionOverloads overloads sqlArgs with
-                            | None ->
-                                raisef
-                                    QueryResolveException
-                                    "Couldn't deduce table function overload: %O(%s)"
-                                    funcName
-                                    (newArgs |> Seq.map string |> String.concat ", ")
-                            | Some(_, ret) -> Some <| decompileFieldType ret
+                    if Option.isNone returnType && Map.containsKey funcName allowedTableFunctions then
+                        raisef
+                            QueryResolveException
+                            "Couldn't deduce table function overload: %O(%s)"
+                            funcName
+                            (newArgs |> Seq.map string |> String.concat ", ")
 
                     let fieldsMap =
                         Map.singleton
@@ -3626,9 +3598,17 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                     let fromInfo = unionFromExprInfo fromInfo myFromInfo
                     (fromInfo, TETypeDomain(relaxFieldType resType, flags))
 
+            let newAlias =
+                match tab.Expression with
+                // PostgreSQL would name the column after the alias.
+                | TETableFunc(funcName, _) when Option.isNone tab.Alias.Fields ->
+                    { tab.Alias with
+                        Fields = Some [| funcName |] }
+                | _ -> tab.Alias
+
             let newTab =
-                { Alias = tab.Alias
-                  Lateral = tab.Lateral
+                { Alias = newAlias
+                  Lateral = isLateral
                   Expression = newExpr }
 
             (fromInfo, FTableExpr newTab)
@@ -3649,15 +3629,7 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                 | Cross -> isInner
                 | _ -> false
 
-            let (infoB, newB) =
-                try
-                    resolveFromExpr ctx infoA isInner2 flags join.B
-                with :? QueryResolveException as e when join.Type = Cross && e.Message.StartsWith("Unknown field:") ->
-                    match join.B with
-                    | FTableExpr tab when not tab.Lateral ->
-                        let lateralTab = { tab with Lateral = true }
-                        resolveFromExpr ctx infoA isInner2 flags (FTableExpr lateralTab)
-                    | _ -> reraise ()
+            let (infoB, newB) = resolveFromExpr ctx infoA isInner2 flags join.B
 
             let localCtx = addFromToContext infoB ctx
 
@@ -4195,7 +4167,7 @@ let private resolveArgumentsMap
     (callbacks: ResolveCallbacks)
     (rawArguments: ParsedArgumentsMap)
     (flags: ExprResolutionFlags)
-    : ResolvedArgumentsMap * FindArgument =
+    : ResolvedArgumentsMap * FindArgument * bool =
     let resolveOne name arg =
         if not <| flags.AllowInternalNames then
             checkName name
@@ -4210,7 +4182,12 @@ let private resolveArgumentsMap
         | PGlobal name -> Map.tryFind name globalArgumentTypes
 
     let attrsQualifier =
-        QueryResolver(callbacks, getHalfArgument, emptyExprResolutionFlags)
+        QueryResolver(
+            callbacks,
+            getHalfArgument,
+            { emptyExprResolutionFlags with
+                AnyFunction = flags.AnyFunction }
+        )
 
     let resolveAttrs name (arg: ResolvedArgument) =
         let rawArg = OrderedMap.find name rawArguments
@@ -4224,16 +4201,18 @@ let private resolveArgumentsMap
         | PLocal _ as arg -> OrderedMap.tryFind arg localArguments
         | PGlobal name -> Map.tryFind name globalArgumentTypes
 
-    (localArguments, getArgument)
+    (localArguments, getArgument, attrsQualifier.Privileged)
 
 let private getArgumentsQualifier
     (callbacks: ResolveCallbacks)
     (arguments: ParsedArgumentsMap)
     (flags: ExprResolutionFlags)
     =
-    let (localArguments, getArgument) = resolveArgumentsMap callbacks arguments flags
+    let (localArguments, getArgument, isPrivileged) =
+        resolveArgumentsMap callbacks arguments flags
+
     let qualifier = QueryResolver(callbacks, getArgument, flags)
-    (localArguments, qualifier)
+    (localArguments, qualifier, isPrivileged)
 
 let resolveSelectExpr
     (callbacks: ResolveCallbacks)
@@ -4241,7 +4220,7 @@ let resolveSelectExpr
     (flags: ExprResolutionFlags)
     (select: ParsedSelectExpr)
     : ResolvedArgumentsMap * ResolvedSelectExpr =
-    let (localArguments, qualifier) = getArgumentsQualifier callbacks arguments flags
+    let (localArguments, qualifier, _) = getArgumentsQualifier callbacks arguments flags
     let (info, qQuery) = qualifier.ResolveSelectExpr subExprSelectFlags select
 
     if Array.length info.Fields <> 1 then
@@ -4260,7 +4239,7 @@ let resolveSingleFieldExpr
     (fromMapping: SingleFromMapping)
     (expr: ParsedFieldExpr)
     : SingleFieldExprInfo * ResolvedFieldExpr =
-    let (localArguments, qualifier) = getArgumentsQualifier callbacks arguments flags
+    let (localArguments, qualifier, _) = getArgumentsQualifier callbacks arguments flags
     let (exprInfo, qExpr) = qualifier.ResolveSingleFieldExpr fromMapping expr
 
     let singleInfo =
@@ -4288,7 +4267,7 @@ let resolveViewExpr
     (flags: ExprResolutionFlags)
     (viewExpr: ParsedViewExpr)
     : ResolvedViewExpr =
-    let (localArguments, qualifier) =
+    let (localArguments, qualifier, privilegedArguments) =
         getArgumentsQualifier callbacks viewExpr.Arguments flags
 
     let (info, qQuery) = qualifier.ResolveSelectExpr viewExprSelectFlags viewExpr.Select
@@ -4303,14 +4282,14 @@ let resolveViewExpr
       Arguments = localArguments
       Select = relabelSelectExpr qQuery
       MainEntity = mainEntity
-      Privileged = qualifier.Privileged }
+      Privileged = qualifier.Privileged || privilegedArguments }
 
 let resolveCommandExpr
     (callbacks: ResolveCallbacks)
     (flags: ExprResolutionFlags)
     (cmdExpr: ParsedCommandExpr)
     : ResolvedCommandExpr =
-    let (localArguments, qualifier) =
+    let (localArguments, qualifier, privilegedArguments) =
         getArgumentsQualifier callbacks cmdExpr.Arguments flags
 
     let (results, qCommand) =
@@ -4319,7 +4298,7 @@ let resolveCommandExpr
     { Pragmas = Map.filter (fun name v -> Set.contains name allowedPragmas) cmdExpr.Pragmas
       Arguments = localArguments
       Command = relabelDataExpr qCommand
-      Privileged = qualifier.Privileged }
+      Privileged = qualifier.Privileged || privilegedArguments }
 
 type SimpleColumnMeta =
     { IsInner: bool
