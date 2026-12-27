@@ -457,6 +457,8 @@ type RealtimeDelta = { Destinations: int[]; Moves: int[][] }
 [<NoEquality; NoComparison>]
 type RealtimeView =
     { Entries: UserViewEntriesResponse
+      // False if the view opted out with a constant `@realtime = false`.
+      Tracked: bool
       Page: RealtimePage option
       Delta: RealtimeDelta option }
 

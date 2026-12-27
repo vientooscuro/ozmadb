@@ -1,0 +1,38 @@
+{
+  "kestrel": { "endpoints": { "http": { "url": "http://127.0.0.1:5099" } } },
+  "ozmaDB": {
+    "authAuthority": "http://127.0.0.1:5097",
+    "authRequireHttpsMetadata": false,
+    "allowAutoMark": true,
+    "homeRegion": "here",
+    "instancesSource": "static",
+    "instances": {
+      "moved": {
+        "region": "elsewhere",
+        "host": "127.0.0.1",
+        "port": 1,
+        "username": "nobody",
+        "password": "nobody",
+        "database": "nobody"
+      },
+      "limited": {
+        "region": "here",
+        "host": "localhost",
+        "port": 55439,
+        "username": "ozmadb_worker_test",
+        "password": "ozmadb_worker_test",
+        "database": "ozmadb_worker_test",
+        "owner": "owner@example.com",
+        "readRateLimitsPerUser": [{ "period": 3600, "limit": 9 }]
+      }
+    },
+    "instance": {
+      "host": "localhost",
+      "port": 55439,
+      "username": "ozmadb_worker_test",
+      "password": "ozmadb_worker_test",
+      "database": "ozmadb_worker_test",
+      "owner": "owner@example.com"
+    }
+  }
+}

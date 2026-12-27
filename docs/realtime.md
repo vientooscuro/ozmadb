@@ -6,11 +6,13 @@ The server omits the cursor for info-only requests, views without dependencies, 
 
 ## Connection
 
-1. Send an authenticated `POST /views/realtime-ticket` for the same instance and account. Use the single-use ticket within 30 seconds.
+1. Send an authenticated `POST /views/realtime-ticket` for the same instance and account. Use the single-use ticket within 30 seconds. A database can have 1,024 unused tickets and the process 16,384. Beyond that the request fails with status 429 and the `rateExceeded` error, retry it later.
 2. Open `/views/realtime` as a WebSocket. Send the ticket as the first text frame within 10 seconds. Keep credentials out of the URL.
 3. Send `{"topics":["…"],"cursors":["…"]}` with the union of all active topic IDs and cursors. Each message replaces the subscription. The legacy array of topic IDs remains valid. An empty array listens only for schema changes. Each subscription accepts up to 1800 topics and 256 cursors within 72 KiB.
 4. The server sends the current schema and revisions on subscription and after relevant commits. Reload metadata and queries if the schema changes. For views without a cursor, a higher revision or an unknown topic (revision -1) requires an HTTP refresh. For views with a cursor, wait for a patch or fallback.
 5. After applying a patch, resubscribe with the new snapshot. Each connection sends at most one patch per source cursor until it is removed from the subscription. This bounds outstanding work during editing. Reconnect with a fresh ticket and the last applied snapshots after disconnection. Connections expire after 15 minutes or at token expiry, whichever comes first.
+
+The server ends a connection with a close frame. Code 1000 means a planned expiry, 1008 an invalid ticket or subscription message, and 1011 an internal error. Reconnect with a fresh ticket in all cases, with a growing delay unless the code is 1000. Code 1006 means that the connection was lost without a close frame.
 
 ## Row updates
 
@@ -23,11 +25,11 @@ A patch frame has `cursor` (the source cursor), `realtime` (the next snapshot) a
 
 ## Incremental execution
 
-The first read executes the requested view. OzmaDB plans subsequent reads from the SQL expression after applying permissions and chunk filters. It caches the request, ordered row fingerprints and, for supported views, a key-to-position index. Baselines expire after 20 minutes of inactivity and share a 64 MiB estimated budget.
+The first read executes the requested view. OzmaDB plans subsequent reads from the SQL expression after applying permissions and chunk filters. It caches the request, ordered row fingerprints and, for supported views, a key-to-position index. Baselines expire after 20 minutes of inactivity. The estimated budget is 64 MiB per database. A database using more than 16 MiB also needs room in the 256 MiB budget of the process. A view which doesn't fit gets no cursor.
 
-Each refresh opens a fresh database context, checks the authenticated account, current permissions and read rate limits, and uses the original arguments, language and theme. For a registered user, a tracked view also observes an opaque account topic. Changes to that user's role, name, root status or enabled flag trigger a new access check even when the view does not read `public.users`. Changing the access context forces a complete read.
+A commit can make several cursors of a connection stale. The server refreshes them in one database context for each language and theme, so their patches come from the same database snapshot and take one read from the rate limit. If a refresh fails, its cursor gets a fallback and the remaining cursors continue in a new context. Each context checks the authenticated account, current permissions and read rate limits, and uses the original arguments, language and theme. For a registered user, a tracked view also observes an opaque account topic. Changes to that user's role, name, root status or enabled flag trigger a new access check even when the view does not read `public.users`. Changing the access context forces a complete read.
 
-Identical requests for the same account, access context, baseline and revision range can share in-flight work or a result cached for one second. Each subscriber receives its own cursor. After a connection adopts the next cursor, its previous baseline can remain available for three seconds for overlapping reconnects. These short-lived entries share a separate 8 MiB budget.
+Identical requests for the same account, access context, baseline and revision range can share in-flight work or a result cached for one second. Each subscriber receives its own cursor. After a connection adopts the next cursor, its previous baseline can remain available for three seconds for overlapping reconnects. These short-lived entries have a separate 8 MiB budget per database.
 
 Committed writes record row IDs, assigned columns and the keys needed by active subscriptions. These details stay on the server. The planner chooses the following strategies.
 
@@ -49,7 +51,21 @@ Window functions, `distinct`, set operations, unsupported joins or aggregates, v
 
 The Prometheus counters `ozmadb_realtime_refresh_total` and `ozmadb_realtime_projected_rows_total` have a `strategy` label. Projected rows exclude key scans, counts and attribute queries. A zero count therefore does not imply zero database work.
 
-Use one backend process per database for live updates. Direct SQL writes and writes from other processes do not publish to this feed. A topic notification can indicate activity on an entity even if the changed row is outside the visible result. Changes that depend only on time or external sources do not trigger notifications.
+Direct SQL writes do not publish to the feed. A topic notification can indicate activity on an entity even if the changed row is outside the visible result. Changes that depend only on time or external sources do not trigger notifications.
+
+## Several backend processes
+
+The feed, topic IDs, tickets and baselines live in the memory of one process, and nothing synchronizes them between processes. Redis settings do not change this. Route all requests for a database, both HTTP and WebSocket, to the same process. Routing by instance name is enough. Routing by client is not: a write handled by another process never reaches the subscribers of this one, even if every client always talks to the same process.
+
+Without such routing:
+
+- a ticket issued by one process is unknown to another, which closes the connection with code 1008;
+- topic IDs and cursors from another process are unknown, so clients refetch over HTTP;
+- views miss writes made through other processes until the next local change or reload.
+
+After a restart or a switch to another process clients get unknown topics or fallbacks and refetch, so no manual action is needed. All connections to one database inside a process share its feed regardless of the credentials. A feed is dropped when neither a cached database context nor a connection uses it.
+
+Sharing this state is deliberately deferred. A possible design derives topic IDs from a keyed hash of the schema version and entity, and publishes revision increments of each commit over Redis or `NOTIFY`. Row history can stay local with `full` as the fallback.
 
 ## Integration check
 

@@ -2,6 +2,7 @@ module OzmaDB.API.UserViews
 
 open FSharpPlus
 open System.Linq
+open System.Runtime.CompilerServices
 open System.Threading.Tasks
 open Microsoft.Extensions.Logging
 open Microsoft.EntityFrameworkCore
@@ -13,7 +14,7 @@ open OzmaDB.OzmaQL.Arguments
 open OzmaDB.OzmaQL.Compile
 open OzmaDB.OzmaQL.Query
 open OzmaDB.OzmaQL.Chunk
-open OzmaDB.OzmaQL.UsedReferences
+open OzmaDB.Layout.Types
 open OzmaDB.Permissions.Types
 open OzmaDB.Permissions.Apply
 open OzmaDB.Permissions.View
@@ -68,35 +69,70 @@ let private applyReadRole (ctx: IContext) (roleType: RoleType) (compiled: Compil
             let appliedDb = applyPermissions ctx.Layout role compiled.UsedDatabase
             applyRoleViewExpr ctx.Layout appliedDb compiled
 
-let private readDependencies (ctx: IContext) roleType (compiled: CompiledViewExpr) =
-    seq {
-        yield! Map.keys compiled.UsedDatabase
+[<NoEquality; NoComparison>]
+type private ViewDependencies =
+    { Layout: Layout
+      Permissions: Permissions
+      Roots: ResolvedEntityRef[] }
 
-        for entity in compiled.RootReads do
-            match ctx.Layout.FindEntity entity with
-            | Some e -> yield e.Root
-            | None -> ()
+// Every role has its own restricted view object, so the view alone identifies the role.
+let private dependenciesCache =
+    ConditionalWeakTable<CompiledViewExpr, ViewDependencies>()
 
-        match getReadRoleWithRef roleType with
+// Only SELECT restrictions are evaluated when reading.
+let private findReadDependencies (ctx: IContext) roleType (compiled: CompiledViewExpr) =
+    let roots =
+        System.Collections.Generic.HashSet<ResolvedEntityRef>(Map.keys compiled.UsedDatabase)
+
+    let addRoot entity =
+        match ctx.Layout.FindEntity entity with
+        | Some e -> roots.Add e.Root |> ignore
         | None -> ()
-        | Some(_, role) ->
-            for KeyValue(root, _) in compiled.UsedDatabase do
-                match Map.tryFind root role.Flattened.Entities with
-                | None -> ()
-                | Some allowed ->
-                    for KeyValue(roleRef, access) in allowed.Roles do
-                        match ctx.Permissions.Find roleRef with
-                        | Some(Ok source) ->
-                            for entity in Map.keys access.Children do
-                                match source.Permissions.FindEntity entity with
-                                | Some(Ok permission) ->
-                                    for db in Map.values permission.UsedDatabases do
-                                        yield! flattenUsedDatabase ctx.Layout db |> Map.keys
-                                | _ -> ()
-                        | _ -> ()
-    }
-    |> Seq.distinct
-    |> Seq.toArray
+
+    Seq.iter addRoot compiled.RootReads
+
+    match getReadRoleWithRef roleType with
+    | None -> ()
+    | Some(_, role) ->
+        for KeyValue(root, _) in compiled.UsedDatabase do
+            match Map.tryFind root role.Flattened.Entities with
+            | None -> ()
+            | Some allowed ->
+                for KeyValue(roleRef, access) in allowed.Roles do
+                    match ctx.Permissions.Find roleRef with
+                    | Some(Ok source) ->
+                        for entity in Map.keys access.Children do
+                            match source.Permissions.FindEntity entity with
+                            | Some(Ok permission) ->
+                                match Map.tryFind RKSelect permission.UsedDatabases with
+                                | None -> ()
+                                | Some db ->
+                                    for KeyValue(schema, entities) in db.Schemas do
+                                        for name in Map.keys entities.Entities do
+                                            addRoot { Schema = schema; Name = name }
+                            | _ -> ()
+                    | _ -> ()
+
+    Seq.toArray roots
+
+let private readDependencies (ctx: IContext) roleType (compiled: CompiledViewExpr) =
+    match dependenciesCache.TryGetValue compiled with
+    | true, cached when
+        obj.ReferenceEquals(cached.Layout, ctx.Layout)
+        && obj.ReferenceEquals(cached.Permissions, ctx.Permissions)
+        ->
+        cached.Roots
+    | _ ->
+        let roots = findReadDependencies ctx roleType compiled
+
+        dependenciesCache.AddOrUpdate(
+            compiled,
+            { Layout = ctx.Layout
+              Permissions = ctx.Permissions
+              Roots = roots }
+        )
+
+        roots
 
 let private removeColumnAttributes (col: UserViewColumn) =
     { col with
@@ -303,6 +339,8 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                     try
                         let compiled = applyReadRole ctx rctx.User.Effective.Type uv.UserView.Compiled
 
+                        let dependencies = readDependencies ctx rctx.User.Effective.Type compiled
+
                         let chunk = Option.defaultValue emptySourceQueryChunk req.Chunk
                         let resolvedChunk = resolveViewExprChunk ctx.Layout compiled chunk
 
@@ -341,8 +379,6 @@ type UserViewsAPI(api: IOzmaDBAPI) =
 
                         let arguments =
                             convertQueryArguments rctx.GlobalArguments extraArgValues req.Args compiled.Query.Arguments
-
-                        let dependencies = readDependencies ctx rctx.User.Effective.Type compiled
 
                         let tracked =
                             track
@@ -417,6 +453,7 @@ type UserViewsAPI(api: IOzmaDBAPI) =
                                       Realtime = snapshot
                                       Result = result
                                       DeferredRequestLinesNumber = deferRequestLinesNumber }
+                                  Tracked = tracked
                                   Page = page
                                   Delta = delta }
                     with

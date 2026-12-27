@@ -1,32 +1,99 @@
 module OzmaDB.HTTP.Realtime
 
 open System
+open System.Collections.Generic
 open System.Net.WebSockets
 open System.Text
 open System.Security.Claims
 open System.Security.Cryptography
+open System.Runtime.CompilerServices
 open Newtonsoft.Json.Linq
 open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.Caching.Memory
+open Microsoft.Extensions.Logging
 open Giraffe
 open Newtonsoft.Json
 open OzmaDB.OzmaQL.AST
+open OzmaDB.SQL.Query
 open OzmaDB.API.Realtime
 open OzmaDB.API.Types
 open OzmaDB.HTTP.Utils
 
-// The browser cannot attach the API's Authorization header to a WebSocket upgrade.
-let private tickets =
-    new MemoryCache(MemoryCacheOptions(SizeLimit = Nullable 4096L))
+// Keys and fingerprints of the pages clients have, see `Baseline`. The estimated size of one database
+// is always limited, and beyond the guaranteed share the total of the process is limited too.
+let private databaseBudget = 64L * 1024L * 1024L
+let private guaranteedShare = 16L * 1024L * 1024L
+let private processBudget = 256L * 1024L * 1024L
+
+type private DatabaseState() =
+    member val Baselines =
+        new MemoryCache(MemoryCacheOptions(SizeLimit = Nullable databaseBudget, TrackStatistics = true))
+
+    member val Recent = new MemoryCache(MemoryCacheOptions(SizeLimit = Nullable(8L * 1024L * 1024L)))
+
+    // Guarded by the lock on `tickets`.
+    member val PendingTickets = 0 with get, set
+
+    member this.BaselinesSize =
+        this.Baselines.GetCurrentStatistics().CurrentEstimatedSize.GetValueOrDefault()
+
+// Dropped together with the feed.
+let private databaseStates = ConditionalWeakTable<Feed, DatabaseState>()
+
+let private databaseState (feed: Feed) =
+    databaseStates.GetValue(feed, (fun _ -> DatabaseState()))
 
 type private Ticket =
     { Feed: Feed
       Owner: string
       Expires: DateTimeOffset
       Read: string -> string -> (IOzmaDBAPI -> Task<HttpJobResponse>) -> CancellationToken -> Task<unit> }
+
+// The browser cannot attach the API's Authorization header to a WebSocket upgrade.
+let private tickets = Dictionary<string, Ticket>()
+let private ticketOrder = Queue<struct (string * int64)>()
+let private ticketLifetime = 30L * 1000L
+let private maxTickets = 16384
+let private maxDatabaseTickets = 1024
+
+let private removeTicket (id: string) =
+    match tickets.TryGetValue id with
+    | true, session ->
+        tickets.Remove id |> ignore
+        let state = databaseState session.Feed
+        state.PendingTickets <- state.PendingTickets - 1
+        Some session
+    | _ -> None
+
+let private dropExpiredTickets () =
+    let now = Environment.TickCount64
+
+    while ticketOrder.Count > 0
+          && (let struct (_, expires) = ticketOrder.Peek() in expires <= now) do
+        let struct (id, _) = ticketOrder.Dequeue()
+        removeTicket id |> ignore
+
+let private tryIssueTicket (session: Ticket) =
+    lock tickets (fun () ->
+        dropExpiredTickets ()
+        let state = databaseState session.Feed
+
+        if tickets.Count >= maxTickets || state.PendingTickets >= maxDatabaseTickets then
+            None
+        else
+            let id = Guid.NewGuid().ToString("N")
+            tickets.Add(id, session)
+            ticketOrder.Enqueue(struct (id, Environment.TickCount64 + ticketLifetime))
+            state.PendingTickets <- state.PendingTickets + 1
+            Some id)
+
+let private takeTicket (id: string) =
+    lock tickets (fun () ->
+        dropExpiredTickets ()
+        removeTicket id)
 
 let ticket (utils: HttpJobUtils) : HttpHandler =
     fun next ctx ->
@@ -38,22 +105,16 @@ let ticket (utils: HttpJobUtils) : HttpHandler =
             | _ -> DateTimeOffset.UtcNow.AddMinutes 15.
 
         let issue (api: IOzmaDBAPI) =
-            let id = Guid.NewGuid().ToString("N")
-
-            let options =
-                MemoryCacheEntryOptions(
-                    Size = Nullable 1L,
-                    AbsoluteExpirationRelativeToNow = Nullable(TimeSpan.FromSeconds 30.)
-                )
-
             let session =
                 { Feed = api.Request.Context.Realtime
                   Owner = api.Request.User.Saved.Name
                   Read = read
                   Expires = expires }
 
-            tickets.Set(id, session, options) |> ignore
-            Task.FromResult(jobJson {| ticket = id |})
+            match tryIssueTicket session with
+            | Some id -> jobJson {| ticket = id |}
+            | None -> jobError (RIRateExceeded "Too many pending realtime connections, try again later")
+            |> Task.FromResult
 
         utils.PerformReadJob issue next ctx
 
@@ -84,18 +145,13 @@ let private scope (api: IOzmaDBAPI) =
       Privileged = api.Request.IsPrivileged }
 
 type private Baseline =
-    { Feed: Feed
-      Scope: Scope
+    { Scope: Scope
       Request: UserViewRequest
       RequestKey: string
       Snapshot: Snapshot
       Hash: string
       Rows: string[]
       Page: RealtimePage option }
-
-// Keep keys and fingerprints rather than open transactions or full original rows.
-let private baselines =
-    new MemoryCache(MemoryCacheOptions(SizeLimit = Nullable(64L * 1024L * 1024L)))
 
 let private fingerprint row =
     JsonConvert.SerializeObject(row)
@@ -107,22 +163,30 @@ let private estimatedSize (state: Baseline) =
     let rowSize = if state.Page.IsSome then 288L else 176L
     2048L + int64 state.Rows.Length * rowSize + int64 state.RequestKey.Length * 4L
 
-let private remember (state: Baseline) =
-    let cursor = Guid.NewGuid().ToString("N")
+let private hasRoom (db: DatabaseState) =
+    db.BaselinesSize <= guaranteedShare
+    || (databaseStates |> Seq.sumBy (fun entry -> entry.Value.BaselinesSize)) < processBudget
 
-    let opts =
-        MemoryCacheEntryOptions(
-            Size = Nullable(estimatedSize state),
-            SlidingExpiration = Nullable(TimeSpan.FromMinutes 20.)
-        )
+let private remember (db: DatabaseState) (state: Baseline) =
+    if not (hasRoom db) then
+        db.Baselines.Compact 0.1
+        state.Snapshot
+    else
+        let cursor = Guid.NewGuid().ToString("N")
 
-    baselines.Set(cursor, state, opts) |> ignore
+        let opts =
+            MemoryCacheEntryOptions(
+                Size = Nullable(estimatedSize state),
+                SlidingExpiration = Nullable(TimeSpan.FromMinutes 20.)
+            )
 
-    match baselines.TryGetValue cursor with
-    | true, _ ->
-        { state.Snapshot with
-            Cursor = Some cursor }
-    | _ -> state.Snapshot
+        db.Baselines.Set(cursor, state, opts) |> ignore
+
+        match db.Baselines.TryGetValue cursor with
+        | true, _ ->
+            { state.Snapshot with
+                Cursor = Some cursor }
+        | _ -> state.Snapshot
 
 let initialView (api: IOzmaDBAPI) (req: UserViewRequest) =
     task {
@@ -130,16 +194,13 @@ let initialView (api: IOzmaDBAPI) (req: UserViewRequest) =
         | Ok view ->
             let res = view.Entries
 
-            if
-                res.Realtime.Topics.IsEmpty
-                || Map.tryFind (OzmaQLName "realtime") res.Result.Attributes = Some(OzmaDB.SQL.AST.VBool false)
-            then
+            if res.Realtime.Topics.IsEmpty || not view.Tracked then
                 return jobJson res
             else
                 let snapshot =
                     remember
-                        { Feed = api.Request.Context.Realtime
-                          Scope = scope api
+                        (databaseState api.Request.Context.Realtime)
+                        { Scope = scope api
                           Request = req
                           RequestKey = JsonConvert.SerializeObject req
                           Snapshot = res.Realtime
@@ -231,13 +292,10 @@ type private RefreshKey =
       Keys: OzmaDB.SQL.AST.Value[]
       Total: int option }
 
-let private recent =
-    new MemoryCache(MemoryCacheOptions(SizeLimit = Nullable(8L * 1024L * 1024L)))
-
 // Two connections can briefly overlap on the same cursor during a reconnect.
 // Move acknowledged sources out of the active budget but let a late reader catch up.
-let private acknowledge (cursor: string) =
-    match baselines.TryGetValue cursor with
+let private acknowledge (db: DatabaseState) (cursor: string) =
+    match db.Baselines.TryGetValue cursor with
     | true, (:? Baseline as state) ->
         let opts =
             MemoryCacheEntryOptions(
@@ -245,19 +303,25 @@ let private acknowledge (cursor: string) =
                 AbsoluteExpirationRelativeToNow = Nullable(TimeSpan.FromSeconds 3.)
             )
 
-        recent.Set(cursor, state, opts) |> ignore
-        baselines.Remove cursor
+        db.Recent.Set(cursor, state, opts) |> ignore
+        db.Baselines.Remove cursor
     | _ -> ()
 
-let private baseline (cursor: string) =
-    match baselines.TryGetValue cursor with
-    | true, value -> true, value
-    | _ -> recent.TryGetValue cursor
+let private tryBaseline (db: DatabaseState) (cursor: string) =
+    let found =
+        match db.Baselines.TryGetValue cursor with
+        | true, value -> true, value
+        | _ -> db.Recent.TryGetValue cursor
+
+    match found with
+    | true, (:? Baseline as state) -> Some state
+    | _ -> None
 
 let private inFlight =
     Collections.Concurrent.ConcurrentDictionary<RefreshKey, Lazy<Task<Advance option>>>()
 
 let private share
+    (db: DatabaseState)
     (key: RefreshKey)
     (previous: Baseline)
     (ct: CancellationToken)
@@ -267,7 +331,7 @@ let private share
         let work =
             lazy
                 (task {
-                    match recent.TryGetValue key with
+                    match db.Recent.TryGetValue key with
                     | true, (:? Advance as cached) ->
                         OzmaDB.Metrics.realtimeRefreshed "shared" 0
                         return Some cached
@@ -287,7 +351,7 @@ let private share
                                     AbsoluteExpirationRelativeToNow = Nullable(TimeSpan.FromSeconds 1.)
                                 )
 
-                            recent.Set(key, change, opts) |> ignore
+                            db.Recent.Set(key, change, opts) |> ignore
                         | _ -> ()
 
                         return result
@@ -309,180 +373,284 @@ let private share
                 return! compute ()
     }
 
-let private refresh (session: Ticket) (current: Snapshot) (cursor: string) ct =
+[<Struct>]
+type private Frame =
+    { Json: string
+      Successor: string option }
+
+let private fallbackFrame (cursor: string) =
+    { Json = JsonConvert.SerializeObject({| fallback = cursor |})
+      Successor = None }
+
+let private isStale (current: Snapshot) (previous: Baseline) =
+    previous.Snapshot.Schema = current.Schema
+    && previous.Snapshot.Topics
+       |> Map.exists (fun key rev ->
+           match Map.tryFind key current.Topics with
+           | Some latest -> latest < 0L || latest > rev
+           | None -> false)
+
+// Raises on database errors. `failed` tells that the transaction may be aborted.
+let private refreshOne
+    (session: Ticket)
+    (db: DatabaseState)
+    (api: IOzmaDBAPI)
+    (cursor: string)
+    (previous: Baseline)
+    (failed: bool ref)
+    =
     task {
-        let fallback = JsonConvert.SerializeObject({| fallback = cursor |})
+        let identity = scope api
+        let req = previous.Request
 
-        match baseline cursor with
-        | true, (:? Baseline as previous) when
-            obj.ReferenceEquals(previous.Feed, session.Feed)
-            && (let name, _, _ = previous.Scope.Saved in name = session.Owner)
-            ->
-            let stale =
-                previous.Snapshot.Topics
-                |> Map.exists (fun key rev ->
-                    match Map.tryFind key current.Topics with
-                    | Some latest -> latest < 0L || latest > rev
-                    | None -> false)
+        let flags =
+            req.Flags
+            |> Option.map (fun f ->
+                { f with
+                    DeferRequestLinesNumber = false })
 
-            if previous.Snapshot.Schema <> current.Schema || not stale then
+        let page = if identity = previous.Scope then previous.Page else None
+
+        let compute () =
+            task {
+                let basis = Some(previous.Snapshot, page)
+
+                match! api.UserViews.GetRealtimeView { req with Flags = flags } basis with
+                | Ok view when view.Entries.Info.Hash = previous.Hash -> return Some(advance previous identity view)
+                | Ok _ -> return None
+                | Error _ ->
+                    failed.Value <- true
+                    return None
+            }
+
+        let! change =
+            match page with
+            | None -> compute ()
+            | Some index ->
+                let topics = previous.Snapshot.Topics |> Map.keys |> Seq.toArray
+
+                let key =
+                    { Feed = session.Feed
+                      Scope = identity
+                      Request = previous.RequestKey
+                      Hash = previous.Hash
+                      Before = previous.Snapshot
+                      After = session.Feed.Current(topics, checkpoint = api.Request.Context.RealtimeCheckpoint)
+                      Rows = previous.Rows
+                      Keys = index.Keys
+                      Total = index.Total }
+
+                share db key previous api.Request.Context.CancellationToken compute
+
+        match change with
+        | None -> return None
+        | Some change ->
+            let snapshot = remember db change.Next
+
+            if snapshot.Cursor.IsNone then
                 return None
             else
-                let mutable response = (fallback, None)
+                let json =
+                    JsonConvert.SerializeObject(
+                        {| cursor = cursor
+                           realtime = snapshot
+                           patch = JRaw(change.Patch) |}
+                    )
 
-                let read (api: IOzmaDBAPI) =
-                    task {
-                        if
-                            obj.ReferenceEquals(api.Request.Context.Realtime, session.Feed)
-                            && api.Request.User.Saved.Name = session.Owner
-                            && api.Request.Context.SchemaVersion = current.Schema
-                        then
-                            let identity = scope api
-                            let req = previous.Request
-
-                            let flags =
-                                req.Flags
-                                |> Option.map (fun f ->
-                                    { f with
-                                        DeferRequestLinesNumber = false })
-
-                            let page = if identity = previous.Scope then previous.Page else None
-
-                            let compute () =
-                                task {
-                                    let basis = Some(previous.Snapshot, page)
-
-                                    match! api.UserViews.GetRealtimeView { req with Flags = flags } basis with
-                                    | Ok view when view.Entries.Info.Hash = previous.Hash ->
-                                        return Some(advance previous identity view)
-                                    | _ -> return None
-                                }
-
-                            let! change =
-                                match page with
-                                | None -> compute ()
-                                | Some index ->
-                                    let topics = previous.Snapshot.Topics |> Map.keys |> Seq.toArray
-
-                                    let key =
-                                        { Feed = session.Feed
-                                          Scope = identity
-                                          Request = previous.RequestKey
-                                          Hash = previous.Hash
-                                          Before = previous.Snapshot
-                                          After =
-                                            session.Feed.Current(
-                                                topics,
-                                                checkpoint = api.Request.Context.RealtimeCheckpoint
-                                            )
-                                          Rows = previous.Rows
-                                          Keys = index.Keys
-                                          Total = index.Total }
-
-                                    share key previous api.Request.Context.CancellationToken compute
-
-                            match change with
-                            | Some change ->
-                                let snapshot = remember change.Next
-
-                                if snapshot.Cursor.IsSome then
-                                    let json =
-                                        JsonConvert.SerializeObject(
-                                            {| cursor = cursor
-                                               realtime = snapshot
-                                               patch = JRaw(change.Patch) |}
-                                        )
-
-                                    response <- json, snapshot.Cursor
-                            | None -> ()
-
-                        return jobJson ()
-                    }
-
-                do! session.Read previous.Scope.Language previous.Scope.Theme read ct
-                return Some response
-        | _ -> return Some(fallback, None)
+                return
+                    Some
+                        { Json = json
+                          Successor = snapshot.Cursor }
     }
 
-let private takeTicket (id: string) =
-    lock tickets (fun () ->
-        match tickets.TryGetValue id with
-        | true, (:? Ticket as feed) ->
-            tickets.Remove id
-            Some feed
-        | _ -> None)
+// Refreshes all cursors of one language and theme in a single context. A failed refresh can abort
+// its transaction, so only then the remaining cursors continue in a new one.
+let private refreshBatch
+    (logger: ILogger)
+    (session: Ticket)
+    (db: DatabaseState)
+    (schema: int)
+    (batch: struct (string * Baseline)[])
+    (ct: CancellationToken)
+    =
+    task {
+        let frames =
+            batch |> Array.map (fun (struct (cursor, _)) -> cursor, fallbackFrame cursor)
+
+        let struct (_, first) = batch.[0]
+        let next = ref 0
+        let mutable running = true
+
+        let read (api: IOzmaDBAPI) =
+            task {
+                let mutable usable =
+                    obj.ReferenceEquals(api.Request.Context.Realtime, session.Feed)
+                    && api.Request.User.Saved.Name = session.Owner
+                    && api.Request.Context.SchemaVersion = schema
+
+                while usable && next.Value < batch.Length do
+                    let index = next.Value
+                    let struct (cursor, previous) = batch.[index]
+                    let failed = ref false
+                    next.Value <- index + 1
+
+                    try
+                        match! refreshOne session db api cursor previous failed with
+                        | Some frame -> frames.[index] <- cursor, frame
+                        | None -> ()
+                    with
+                    | IsConcurrentUpdateException e ->
+                        // Retried by the caller, starting from this cursor.
+                        next.Value <- index
+                        raise e
+                    | e when not ct.IsCancellationRequested ->
+                        logger.LogError(e, "Failed to refresh a realtime view {source}", previous.Request.Source)
+                        failed.Value <- true
+
+                    usable <- not failed.Value
+
+                return jobJson ()
+            }
+
+        while running do
+            let start = next.Value
+
+            try
+                do! session.Read first.Scope.Language first.Scope.Theme read ct
+            with e when not ct.IsCancellationRequested ->
+                logger.LogError(e, "Failed to refresh realtime views")
+
+            running <- next.Value > start && next.Value < batch.Length
+
+        return frames
+    }
+
+[<Struct>]
+type private Message =
+    | Text of string
+    | Invalid
+    | Closed
 
 let private receive (socket: WebSocket) (buffer: byte[]) (ct: CancellationToken) =
     task {
         let mutable count = 0
-        let mutable reading = true
+        let mutable result = ValueNone
 
-        while reading do
+        while ValueOption.isNone result do
             let! frame = socket.ReceiveAsync(ArraySegment(buffer, count, buffer.Length - count), ct)
+            count <- count + frame.Count
 
-            if frame.MessageType <> WebSocketMessageType.Text then
-                count <- 0
-                reading <- false
-            else
-                count <- count + frame.Count
-                reading <- not frame.EndOfMessage
+            if frame.MessageType = WebSocketMessageType.Close then
+                result <- ValueSome Closed
+            elif frame.MessageType <> WebSocketMessageType.Text then
+                result <- ValueSome Invalid
+            elif frame.EndOfMessage then
+                result <- ValueSome(Text(Encoding.UTF8.GetString(buffer, 0, count)))
+            elif count = buffer.Length then
+                result <- ValueSome Invalid
 
-                if reading && count = buffer.Length then
-                    raise (WebSocketException())
-
-        return Encoding.UTF8.GetString(buffer, 0, count)
+        return ValueOption.get result
     }
 
-let private stream (socket: WebSocket) (session: Ticket) (cts: CancellationTokenSource) =
+type private Subscription =
+    { Topics: string[]
+      TopicSet: HashSet<string>
+      Cursors: string[] }
+
+let private emptySubscription =
+    { Topics = [||]
+      TopicSet = HashSet()
+      Cursors = [||] }
+
+let private tryParseSubscription (message: string) =
+    try
+        let topics, cursors =
+            match JToken.Parse message with
+            | :? JArray as topics -> topics.ToObject<string[]>(), [||]
+            | :? JObject as obj when obj.["topics"] <> null && obj.["cursors"] <> null ->
+                obj.["topics"].ToObject<string[]>(), obj.["cursors"].ToObject<string[]>()
+            | _ -> null, null
+
+        let isId (s: string) = not (isNull s) && s.Length = 32
+
+        if
+            isNull topics
+            || isNull cursors
+            || cursors.Length > 256
+            || topics.Length > 1800
+            || not (Array.forall isId topics)
+            || not (Array.forall isId cursors)
+        then
+            None
+        else
+            Some
+                { Topics = topics
+                  TopicSet = HashSet topics
+                  Cursors = cursors }
+    with
+    | :? JsonException
+    | :? ArgumentException -> None
+
+let private closeTimeout = TimeSpan.FromSeconds 10.
+
+// `stop` ends the session, `abort` kills the connection. Cancelling a pending socket operation aborts
+// the socket, so only `abort` is used for those to be able to send a close frame.
+let private stream
+    (logger: ILogger)
+    (socket: WebSocket)
+    (session: Ticket)
+    (stop: CancellationTokenSource)
+    (abort: CancellationToken)
+    =
     task {
-        let ct = cts.Token
+        let ct = stop.Token
+        let db = databaseState session.Feed
         let signal = Channel.CreateBounded<unit>(1)
         let notify () = signal.Writer.TryWrite(()) |> ignore
-        let mutable subscription: string[] * string[] = [||], [||]
+        let subscription = ref emptySubscription
+        let status = ref WebSocketCloseStatus.NormalClosure
 
+        // Runs on the committing request's thread for every open socket.
         use _subscription =
             session.Feed.Changed.Subscribe(fun changes ->
                 match changes with
                 | None -> notify ()
-                | Some ids when Volatile.Read(&subscription) |> fst |> Array.exists ids.Contains -> notify ()
-                | _ -> ())
+                | Some ids ->
+                    if ids |> Set.exists (Volatile.Read(&subscription.contents).TopicSet.Contains) then
+                        notify ())
 
         let reader =
             task {
                 let buffer = Array.zeroCreate<byte> 73728
+                let mutable reading = true
+
+                let reject () =
+                    status.Value <- WebSocketCloseStatus.PolicyViolation
+                    stop.Cancel()
 
                 try
-                    while not ct.IsCancellationRequested do
-                        let! message = receive socket buffer ct
-
-                        if message = "" then
-                            cts.Cancel()
-                        else
-                            let payload = JToken.Parse message
-
-                            let topics, cursors =
-                                match payload with
-                                | :? JArray -> payload.ToObject<string[]>(), [||]
-                                | :? JObject as obj when obj.["topics"] <> null && obj.["cursors"] <> null ->
-                                    obj.["topics"].ToObject<string[]>(), obj.["cursors"].ToObject<string[]>()
-                                | _ -> null, null
-
-                            if
-                                isNull topics
-                                || isNull cursors
-                                || cursors.Length > 256
-                                || topics.Length > 1800
-                                || Array.exists
-                                    (fun (s: string) -> isNull s || s.Length <> 32)
-                                    (Array.append topics cursors)
-                            then
-                                cts.Cancel()
-                            else
-                                Volatile.Write(&subscription, (topics, cursors))
-                                notify ()
+                    try
+                        while reading do
+                            match! receive socket buffer abort with
+                            | Closed -> reading <- false
+                            // The close frame has been sent, wait for the answer.
+                            | _ when ct.IsCancellationRequested -> ()
+                            | Invalid -> reject ()
+                            | Text message ->
+                                match tryParseSubscription message with
+                                | None -> reject ()
+                                | Some parsed ->
+                                    Volatile.Write(&subscription.contents, parsed)
+                                    notify ()
+                    with
+                    | :? OperationCanceledException
+                    | :? WebSocketException -> ()
                 finally
-                    cts.Cancel()
+                    stop.Cancel()
             }
+
+        let send (json: string) =
+            socket.SendAsync(ArraySegment(Encoding.UTF8.GetBytes json), WebSocketMessageType.Text, true, abort)
 
         let writer =
             task {
@@ -491,46 +659,65 @@ let private stream (socket: WebSocket) (session: Ticket) (cts: CancellationToken
                 let mutable sent: Map<string, string option> = Map.empty
 
                 try
-                    while not ct.IsCancellationRequested do
-                        let! _ = signal.Reader.ReadAsync(ct)
-                        let keys, cursors = Volatile.Read(&subscription)
-                        let snapshot = session.Feed.Current keys
+                    try
+                        while not ct.IsCancellationRequested do
+                            let! _ = signal.Reader.ReadAsync(ct)
+                            let current = Volatile.Read(&subscription.contents)
+                            let snapshot = session.Feed.Current current.Topics
 
-                        let send (json: string) =
-                            socket.SendAsync(
-                                ArraySegment(Encoding.UTF8.GetBytes json),
-                                WebSocketMessageType.Text,
-                                true,
-                                ct
-                            )
-
-                        do!
-                            send (
-                                JsonConvert.SerializeObject(
-                                    {| schema = snapshot.Schema
-                                       topics = snapshot.Topics |}
+                            do!
+                                send (
+                                    JsonConvert.SerializeObject(
+                                        {| schema = snapshot.Schema
+                                           topics = snapshot.Topics |}
+                                    )
                                 )
-                            )
 
-                        let active = Set.ofArray cursors
-                        // Keep the source for reconnects until the client actually adopts its successor.
-                        for KeyValue(cursor, successor) in sent do
-                            if not (active.Contains cursor) && Option.exists active.Contains successor then
-                                acknowledge cursor
+                            let active = Set.ofArray current.Cursors
+                            // Keep the source for reconnects until the client actually adopts its successor.
+                            for KeyValue(cursor, successor) in sent do
+                                if not (active.Contains cursor) && Option.exists active.Contains successor then
+                                    acknowledge db cursor
 
-                        sent <- Map.filter (fun cursor _ -> active.Contains cursor) sent
+                            sent <- Map.filter (fun cursor _ -> active.Contains cursor) sent
 
-                        for cursor in active |> Seq.filter (fun cursor -> not (sent.ContainsKey cursor)) do
-                            match! refresh session snapshot cursor ct with
-                            | Some(json, successor) ->
-                                sent <- Map.add cursor successor sent
-                                do! send json
-                            | None -> ()
+                            let stale = ResizeArray<struct (string * Baseline)>()
 
-                        if cursors.Length > 0 then
-                            do! Task.Delay(150, ct)
+                            for cursor in active do
+                                if not (sent.ContainsKey cursor) then
+                                    match tryBaseline db cursor with
+                                    | Some previous when (let name, _, _ = previous.Scope.Saved in name = session.Owner) ->
+                                        if isStale snapshot previous then
+                                            stale.Add(struct (cursor, previous))
+                                    | _ ->
+                                        sent <- Map.add cursor None sent
+                                        do! send (fallbackFrame cursor).Json
+
+                            for _, batch in
+                                stale
+                                |> Seq.groupBy (fun (struct (_, previous)) ->
+                                    struct (previous.Scope.Language, previous.Scope.Theme)) do
+                                let! frames = refreshBatch logger session db snapshot.Schema (Seq.toArray batch) ct
+
+                                for cursor, frame in frames do
+                                    sent <- Map.add cursor frame.Successor sent
+                                    do! send frame.Json
+
+                            if current.Cursors.Length > 0 then
+                                do! Task.Delay(150, ct)
+                    with
+                    | :? OperationCanceledException when ct.IsCancellationRequested -> ()
+                    | :? WebSocketException -> ()
+                    | e ->
+                        logger.LogError(e, "Realtime connection failed")
+                        status.Value <- WebSocketCloseStatus.InternalServerError
                 finally
-                    cts.Cancel()
+                    stop.Cancel()
+
+                match socket.State with
+                | WebSocketState.Open
+                | WebSocketState.CloseReceived -> do! socket.CloseOutputAsync(status.Value, null, abort)
+                | _ -> ()
             }
 
         do! Task.WhenAll(reader :> Task, writer :> Task)
@@ -542,26 +729,37 @@ let connect: HttpHandler =
             if not ctx.WebSockets.IsWebSocketRequest then
                 return! RequestErrors.BAD_REQUEST "WebSocket required" next ctx
             else
+                let logger = ctx.GetLogger "OzmaDB.HTTP.Realtime"
                 use! socket = ctx.WebSockets.AcceptWebSocketAsync()
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted)
-                cts.CancelAfter(TimeSpan.FromSeconds 10.)
+                use abort = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted)
+                abort.CancelAfter closeTimeout
 
                 try
-                    let! id = receive socket (Array.zeroCreate 32) cts.Token
+                    let! message = receive socket (Array.zeroCreate 32) abort.Token
 
-                    match takeTicket id with
-                    | None -> ()
-                    | Some feed ->
-                        let remaining =
-                            min (TimeSpan.FromMinutes 15.) (feed.Expires - DateTimeOffset.UtcNow)
+                    let session =
+                        match message with
+                        | Text id -> takeTicket id
+                        | _ -> None
 
-                        if remaining > TimeSpan.Zero then
-                            cts.CancelAfter(remaining)
-                            do! stream socket feed cts
+                    let remaining =
+                        match session with
+                        | Some session -> min (TimeSpan.FromMinutes 15.) (session.Expires - DateTimeOffset.UtcNow)
+                        | None -> TimeSpan.Zero
+
+                    match session with
+                    | Some session when remaining > TimeSpan.Zero ->
+                        abort.CancelAfter Timeout.InfiniteTimeSpan
+                        use stop = CancellationTokenSource.CreateLinkedTokenSource(abort.Token)
+                        use _ = stop.Token.Register(fun () -> abort.CancelAfter closeTimeout)
+                        stop.CancelAfter remaining
+                        do! stream logger socket session stop abort.Token
+                    | _ -> do! socket.CloseAsync(WebSocketCloseStatus.PolicyViolation, "Invalid ticket", abort.Token)
                 with
                 | :? OperationCanceledException
-                | :? WebSocketException
-                | :? JsonException -> ()
+                | :? WebSocketException -> ()
+                // The response has already started, so the usual error handler can't be used.
+                | e -> logger.LogError(e, "Realtime connection failed")
 
                 return Some ctx
         }
