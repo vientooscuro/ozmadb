@@ -97,17 +97,47 @@ namespace OzmaDBSchema.PgCatalog
             "to_tsvector", "transaction_timestamp", "ts_headline", "uuidv4", "uuidv7", "websearch_to_tsquery",
         };
 
-        // Functions that work with server files, processes or large objects. They can't be called from OzmaQL,
-        // no matter who has written the query.
-        public static readonly IReadOnlySet<string> DangerousFunctions = new HashSet<string>
+        // Functions that can't be called from OzmaQL by anyone, because they run SQL or read tables around
+        // the permission checks, or work with the server itself. This is only defence in depth: other functions
+        // may do the same, so the database role of OzmaDB should be unprivileged.
+        private static readonly string[] dangerousFunctionPrefixes =
         {
-            "pg_read_file", "pg_read_binary_file", "pg_ls_dir", "pg_stat_file",
-            "pg_sleep", "pg_sleep_for", "pg_sleep_until", "pg_cancel_backend", "pg_terminate_backend",
-            "pg_reload_conf", "pg_rotate_logfile", "pg_switch_wal",
-            "pg_start_backup", "pg_stop_backup", "pg_backup_start", "pg_backup_stop", "pg_create_restore_point",
-            "lo_import", "lo_export", "lo_creat", "lo_create", "lo_unlink",
-            "pg_relation_filepath", "pg_filenode_relation",
+            // SQL and tables by name.
+            "query_to_xml", "cursor_to_xml", "table_to_xml", "schema_to_xml", "database_to_xml",
+            // Server files.
+            "pg_read_", "pg_ls_", "pg_control_",
+            // Replication, backups and WAL.
+            "pg_logical_", "pg_replication_", "pg_backup_", "pg_wal_replay_",
+            // Locks and delays.
+            "pg_advisory_", "pg_try_advisory_", "pg_sleep",
+            // Administration.
+            "pg_log_", "pg_stat_reset", "pg_clear_", "pg_restore_", "binary_upgrade_",
         };
+
+        private static readonly HashSet<string> dangerousFunctions = new(StringComparer.OrdinalIgnoreCase)
+        {
+            // `ts_rewrite` runs SQL only in one of its overloads, but functions are checked by name.
+            "ts_stat", "ts_rewrite", "currtid2",
+            "pg_stat_file", "pg_current_logfile", "pg_hba_file_rules", "pg_ident_file_mappings",
+            "pg_show_all_file_settings", "pg_relation_filepath", "pg_filenode_relation", "pg_tablespace_location",
+            "pg_available_wal_summaries", "pg_wal_summary_contents",
+            // Not a prefix, because functions of users can also start with `lo_`.
+            "lo_close", "lo_creat", "lo_create", "lo_export", "lo_from_bytea", "lo_get", "lo_import", "lo_lseek",
+            "lo_lseek64", "lo_open", "lo_put", "lo_tell", "lo_tell64", "lo_truncate", "lo_truncate64", "lo_unlink",
+            "loread", "lowrite",
+            "pg_create_physical_replication_slot", "pg_create_logical_replication_slot",
+            "pg_copy_physical_replication_slot", "pg_copy_logical_replication_slot", "pg_drop_replication_slot",
+            "pg_sync_replication_slots", "pg_promote", "pg_switch_wal", "pg_create_restore_point",
+            "pg_start_backup", "pg_stop_backup", "pg_export_snapshot",
+            "set_config", "pg_reload_conf", "pg_rotate_logfile", "pg_rotate_logfile_old",
+            "pg_cancel_backend", "pg_terminate_backend", "pg_import_system_collations", "pg_extension_config_dump",
+            "pg_nextoid", "pg_stop_making_pinned_objects",
+            "brin_summarize_new_values", "brin_summarize_range", "brin_desummarize_range", "gin_clean_pending_list",
+        };
+
+        public static bool IsDangerousFunction(string name) =>
+            dangerousFunctions.Contains(name)
+            || dangerousFunctionPrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
 
         public async Task<PgCatalogFunctions> GetPgCatalogFunctions(CancellationToken cancellationToken)
         {
@@ -136,7 +166,7 @@ namespace OzmaDBSchema.PgCatalog
             var result = new List<PgCatalogFunction>();
             foreach (var proc in procs)
             {
-                if (DangerousFunctions.Contains(proc.ProName))
+                if (IsDangerousFunction(proc.ProName))
                     continue;
                 if (!types.TryGetValue(proc.ProRetType, out var retTypName))
                     continue;

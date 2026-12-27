@@ -1,4 +1,5 @@
 import os
+import re
 import uuid
 
 import httpx
@@ -105,7 +106,7 @@ def client():
 
 def test_cached_privileged_view_is_not_served_to_requests(client):
     marker = uuid.uuid4().hex
-    query = f"select query_to_xml('select 1', true, false, '')::string as x, '{marker}' as marker"
+    query = f"select current_setting('server_version') as x, '{marker}' as marker"
     assert post_view(client, query).status_code != 200
     assert check(run_action(client, "read", query=query))["result"]["rows"][0][1] == marker
     resp = post_view(client, query)
@@ -125,7 +126,7 @@ def test_cached_privileged_command_is_not_served_to_requests(client):
     marker = uuid.uuid4().hex
     command = (
         f"update {SCHEMA}.items set kind = '{marker}' "
-        f"where name = 'nobody' and query_to_xml('select 1', true, false, '')::string = '{marker}'"
+        f"where name = 'nobody' and current_setting('server_version') = '{marker}'"
     )
     check(run_action(client, "command", command=command))
     resp = transaction(client, {"type": "command", "command": command, "arguments": {}})
@@ -133,11 +134,73 @@ def test_cached_privileged_command_is_not_served_to_requests(client):
     assert "not allowed in non-privileged queries" in resp.text
 
 
-@pytest.mark.parametrize("function", ["pg_sleep(0)", "pg_ls_dir('.')"])
-def test_dangerous_functions_are_never_callable(client, function):
-    resp = run_action(client, "read", query=f"select {function}::string as x")
+DANGEROUS_FAMILIES = """
+    ^(query|cursor|table|schema|database)_to_xml | ^ts_stat$ | ^ts_rewrite$ | ^lo_ | ^loread$ | ^lowrite$
+    | ^pg_(try_)?advisory_ | ^pg_(ls|read|logical|replication|backup|control|log)_ | ^pg_wal_replay_ | ^pg_sleep
+    | replication_slots?$ | ^pg_(promote|switch_wal|create_restore_point|reload_conf|stat_file)$ | ^set_config$
+    | ^pg_(cancel|terminate)_backend$ | ^pg_stat_reset | ^binary_upgrade_
+"""
+# Only show the state of slots.
+HARMLESS = {"pg_get_replication_slots", "pg_stat_get_replication_slot"}
+
+
+def test_dangerous_families_are_never_callable(client):
+    with psycopg.connect(DATABASE_URL) as conn:
+        query = """select distinct proname from pg_proc
+            where pronamespace = 'pg_catalog'::regnamespace and proname ~ %s"""
+        names = {name for (name,) in conn.execute(query, ("(?x)" + DANGEROUS_FAMILIES,))} - HARMLESS
+    assert len(names) > 80
+    allowed = []
+    for name in sorted(names):
+        resp = run_action(client, "read", query=f"select {name}() as x")
+        if resp.status_code == 200 or not re.search(rf"Function {name} is not allowed(?! in)", resp.text):
+            allowed.append((name, resp.text[:200]))
+    assert not allowed
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "select PG_SLEEP(0)::string as x",
+        'select "pg_sleep"(0)::string as x',
+        'select "PG_SLEEP"(0)::string as x',
+        "select t.x from pg_ls_dir('.') as t (x)",
+        "select pg_advisory_lock(1) over () as x",
+        "select 1 as x, @y = set_config('a.b', 'c', false)",
+        "{ $a string null @{ hint = set_config('a.b', 'c', false) } }: select 1 as x",
+    ],
+)
+def test_dangerous_functions_in_any_position(client, query):
+    resp = run_action(client, "read", query=query)
     assert resp.status_code != 200
-    assert "is not allowed" in resp.text
+    assert "is not allowed" in resp.text and "non-privileged" not in resp.text
+
+
+def test_registered_function_does_not_unlock_dangerous_one(client):
+    ddl = f"create or replace function {SCHEMA}.pg_sleep() returns int language sql as $$ select 1 $$"
+    check(transaction(client, function_op(client, "pg_sleep", ddl)))
+    for resp in (run_action(client, "read", query="select pg_sleep() as x"), post_view(client, "select pg_sleep() as x")):
+        assert resp.status_code != 200
+        assert "is not allowed" in resp.text
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "current_setting('server_version_num')::int > 100000",
+        "pg_typeof(1)::string = 'integer'",
+        "jsonb_typeof('1'::json) = 'number'",
+        "pg_backend_pid() > 0",
+        "pg_table_size('public.schemas') > 0",
+        "plainto_tsquery('word') is not null",
+        "xmlcomment('a')::string = '<!--a-->'",
+        "log(10) = 1",
+        "pg_get_userbyid(10) is not null",
+    ],
+)
+def test_ordinary_functions_stay_callable(client, expression):
+    resp = run_action(client, "read", query=f"select {expression} as x")
+    assert check(resp)["result"]["rows"] == [[True]]
 
 
 # Chunks

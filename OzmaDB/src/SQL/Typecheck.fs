@@ -244,8 +244,8 @@ type PgFunctions =
       Unprivileged: Set<FunctionName> }
 
 // These are not callable from OzmaQL at all, even in queries written by an administrator.
-let dangerousFunctions: Set<FunctionName> =
-    PgCatalogContext.DangerousFunctions |> Seq.map SQLName |> Set.ofSeq
+let isDangerousFunction (SQLName name: FunctionName) : bool =
+    PgCatalogContext.IsDangerousFunction name
 
 let emptyPgFunctions =
     { Signatures = Map.empty

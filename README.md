@@ -42,7 +42,7 @@ Rows of **user_types** and **user_functions** contain DDL which OzmaDB executes 
 
 Statements are executed before the migration, where failures are ignored, and again after it, where a failure cancels the save. So a function can use an entity that is created by the same save.
 
-Queries can't call functions that work with server files, processes or large objects, such as `pg_read_file`, `pg_sleep` or `lo_import`, even when they are written by an administrator.
+Queries can't call some built-in functions even when they are written by an administrator. These are functions that run SQL text or read tables by name (`query_to_xml`, `ts_stat`), and functions that work with server files, large objects, replication, backups, advisory locks or settings (`pg_read_file`, `lo_import`, `pg_advisory_lock`, `set_config`). A registered function with the same name is not available either. This is only defence in depth: connect OzmaDB to PostgreSQL with an unprivileged role.
 
 ## Public API
 
