@@ -189,6 +189,12 @@ def client():
         f"""await OzmaDB.insertEntry({log_ref}, {{ field: 'partial' }});
     try {{ await OzmaDB.runCommand('update {SCHEMA}.counter set value = 1 / (value - value)'); }} catch (e) {{ }}""",
     )
+    action("hang_in_loop", f"await OzmaDB.insertEntry({log_ref}, {{ field: 'partial' }}); for (;;) {{}}")
+    action("hang_at_once", "for (;;) {}")
+    action(
+        "hang_after_error",
+        """for (;;) { try { await OzmaDB.httpRequest({ url: args.url + '-loop' }); } catch (e) { for (;;) {} } }""",
+    )
     action("finish_with_warning", "OzmaDB.finishWith('warning', null, 'Expected warning');")
     action("mute", "OzmaDB.muteEvents(); return { muted: true };")
     action("write_event_and_fail", "OzmaDB.writeEvent({ marker: args.marker }); throw new Error('Expected failure');")
@@ -339,6 +345,23 @@ def test_failed_callbacks_are_rolled_back(client, receiver, callback):
     check(run_action(client, "enqueue_with_callback", url=url, callback=callback))
     assert callback_result(url)
     assert rows(client, f"select count(1) as c from {SCHEMA}.log where field = 'partial'") == [["0"]]
+
+
+@pytest.mark.skipif(not SLOW_PORT, reason="Needs callbackMaxRunTime from dev/config.worker-test.json")
+@pytest.mark.parametrize("callback", ["hang_in_loop", "hang_at_once", "hang_after_error"])
+def test_hanging_callbacks_are_cancelled(client, receiver, callback):
+    url, requests = receiver
+    check(run_action(client, "enqueue_with_callback", url=f"{url}/{callback}", callback=callback))
+    assert "Cancelled after 00:00:03" in callback_result(f"{url}/{callback}")
+    assert rows(client, f"select count(1) as c from {SCHEMA}.log where field = 'partial'") == [["0"]]
+
+    # The queue goes on, and the request is not sent again.
+    check(run_action(client, "enqueue", url=f"{url}/after-{callback}", body="x"))
+    wait_for(lambda: any(r[1] == f"/after-{callback}" for r in requests))
+    assert len([r for r in requests if r[1] == f"/{callback}"]) == 1
+    # Runtimes are reused, so make sure that none of them is stuck or interrupted.
+    for _ in range(20):
+        check(run_action(client, "mute"))
 
 
 def test_callbacks_are_retried_after_conflicts(client, receiver):

@@ -17,4 +17,4 @@ uv run --with pytest --with httpx --with "psycopg[binary]" pytest tests/workers
 
 The config also has an unreachable instance, so every worker test checks that it does not block the others.
 
-Set `OZMADB_TEST_URL` and `OZMADB_TEST_DATABASE_URL` to use another server. The test for slow and foreign instances is skipped then, unless `OZMADB_TEST_SLOW_PORT` and `OZMADB_TEST_FOREIGN_PORT` are set to the ports of these instances (55441 and 55442 in the config). It waits for the next connection attempt, which may take a minute.
+Set `OZMADB_TEST_URL` and `OZMADB_TEST_DATABASE_URL` to use another server. The tests that need this config (slow and foreign instances, hanging callbacks) are skipped then, unless `OZMADB_TEST_SLOW_PORT` and `OZMADB_TEST_FOREIGN_PORT` are set to the ports of these instances (55441 and 55442 in the config). The test for slow instances waits for the next connection attempt, which may take a minute.
