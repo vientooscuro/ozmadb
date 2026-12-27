@@ -190,6 +190,10 @@ let private triggerFunctionBody (table: TimeTable) =
 
     $"""
 begin
+  if tg_op = 'TRUNCATE' then
+    {deleteTasks ""}
+    return null;
+  end if;
   if tg_op = 'DELETE' then
     {deleteTasks (sprintf " and row_id = old.%s" idColumn)}
     return null;
@@ -238,7 +242,8 @@ let buildTimeTriggersMeta (timeTriggers: TimeTriggers) : SQL.DatabaseMeta =
                         [ makeTrigger
                               "time_trigger__"
                               SQL.TMEachRow
-                              [| SQL.TEInsert; SQL.TEDelete; SQL.TEUpdate(Some columns) |] ] }
+                              [| SQL.TEInsert; SQL.TEDelete; SQL.TEUpdate(Some columns) |]
+                          makeTrigger "time_trigger_truncate__" SQL.TMEachStatement [| SQL.TETruncate |] ] }
 
         let schema =
             { Relations = Map.singleton (compileName table.Ref.Name) (SQL.OMTable tableObjects)
