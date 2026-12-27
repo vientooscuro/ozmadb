@@ -773,24 +773,9 @@ and [<NoEquality; NoComparison>] Attribute<'e, 'f> when 'e :> IOzmaQLName and 'f
     interface IOzmaQLString with
         member this.ToOzmaQLString() = this.ToOzmaQLString()
 
-and [<NoEquality; NoComparison>] WindowOrderColumn<'e, 'f> when 'e :> IOzmaQLName and 'f :> IOzmaQLName =
-    { Expr: FieldExpr<'e, 'f>
-      Order: SortOrder option
-      Nulls: NullsOrder option }
-
-    override this.ToString() = this.ToOzmaQLString()
-
-    member this.ToOzmaQLString() =
-        let orderStr = optionToOzmaQLString this.Order
-        let nullsStr = optionToOzmaQLString this.Nulls
-        String.concatWithWhitespaces [ this.Expr.ToOzmaQLString(); orderStr; nullsStr ]
-
-    interface IOzmaQLString with
-        member this.ToOzmaQLString() = this.ToOzmaQLString()
-
 and [<NoEquality; NoComparison>] WindowClause<'e, 'f> when 'e :> IOzmaQLName and 'f :> IOzmaQLName =
     { PartitionBy: FieldExpr<'e, 'f>[]
-      OrderBy: WindowOrderColumn<'e, 'f>[] }
+      OrderBy: OrderColumn<'e, 'f>[] }
 
     override this.ToString() = this.ToOzmaQLString()
 
@@ -940,14 +925,14 @@ and FieldExpr<'e, 'f> when 'e :> IOzmaQLName and 'f :> IOzmaQLName =
         member this.ToOzmaQLString() = this.ToOzmaQLString()
 
 and [<NoEquality; NoComparison>] AggExpr<'e, 'f> when 'e :> IOzmaQLName and 'f :> IOzmaQLName =
-    | AEAll of FieldExpr<'e, 'f>[] * WindowOrderColumn<'e, 'f>[]
-    | AEDistinct of FieldExpr<'e, 'f> * WindowOrderColumn<'e, 'f>[]
+    | AEAll of FieldExpr<'e, 'f>[] * OrderColumn<'e, 'f>[]
+    | AEDistinct of FieldExpr<'e, 'f> * OrderColumn<'e, 'f>[]
     | AEStar
 
     override this.ToString() = this.ToOzmaQLString()
 
     member this.ToOzmaQLString() =
-        let orderByString (orderBy: WindowOrderColumn<'e, 'f>[]) =
+        let orderByString (orderBy: OrderColumn<'e, 'f>[]) =
             if Array.isEmpty orderBy then
                 ""
             else
@@ -1518,7 +1503,9 @@ type FieldExprMapper<'e1, 'f1, 'e2, 'f2>
       EntityReference: 'e1 -> 'e2
       Query: SelectExpr<'e1, 'f1> -> SelectExpr<'e2, 'f2>
       PreAggregate: AggExpr<'e1, 'f1> -> AggExpr<'e1, 'f1>
-      SubEntity: SubEntityContext -> 'f2 -> SubEntityRef -> SubEntityRef }
+      SubEntity: SubEntityContext -> 'f2 -> SubEntityRef -> SubEntityRef
+      // Name of a function or a window function.
+      Function: FunctionName -> FunctionName }
 
 let idFieldExprMapper: FieldExprMapper<'a, 'b, 'a, 'b> =
     { Value = id
@@ -1526,7 +1513,8 @@ let idFieldExprMapper: FieldExprMapper<'a, 'b, 'a, 'b> =
       EntityReference = id
       Query = id
       PreAggregate = id
-      SubEntity = fun _ _ r -> r }
+      SubEntity = fun _ _ r -> r
+      Function = id }
 
 let queryFieldExprMapper (fieldFunc: 'f1 -> 'f2) (queryFunc: SelectExpr<'e, 'f1> -> SelectExpr<'e, 'f2>) =
     { Value = id
@@ -1534,7 +1522,8 @@ let queryFieldExprMapper (fieldFunc: 'f1 -> 'f2) (queryFunc: SelectExpr<'e, 'f1>
       EntityReference = id
       Query = queryFunc
       PreAggregate = id
-      SubEntity = fun _ _ r -> r }
+      SubEntity = fun _ _ r -> r
+      Function = id }
 
 let onlyFieldExprMapper (fieldFunc: 'f1 -> 'f2) =
     { Value = id
@@ -1542,47 +1531,29 @@ let onlyFieldExprMapper (fieldFunc: 'f1 -> 'f2) =
       EntityReference = id
       Query = fun query -> raisef UnexpectedExprException "Unexpected subquery in expression"
       PreAggregate = fun agg -> raisef UnexpectedExprException "Unexpected aggregate in expression"
-      SubEntity = fun _ _ r -> r }
+      SubEntity = fun _ _ r -> r
+      Function = id }
+
+let mapOrderColumn
+    (func: FieldExpr<'e1, 'f1> -> FieldExpr<'e2, 'f2>)
+    (col: OrderColumn<'e1, 'f1>)
+    : OrderColumn<'e2, 'f2> =
+    { Expr = func col.Expr
+      Order = col.Order
+      Nulls = col.Nulls }
 
 let mapAggExpr (func: FieldExpr<'e1, 'f1> -> FieldExpr<'e2, 'f2>) : AggExpr<'e1, 'f1> -> AggExpr<'e2, 'f2> =
     function
-    | AEAll(exprs, orderBy) ->
-        let newOrderBy =
-            Array.map
-                (fun (col: WindowOrderColumn<'e1, 'f1>) ->
-                    { Expr = func col.Expr
-                      Order = col.Order
-                      Nulls = col.Nulls }
-                    : WindowOrderColumn<'e2, 'f2>)
-                orderBy
-
-        AEAll(Array.map func exprs, newOrderBy)
-    | AEDistinct(expr, orderBy) ->
-        let newOrderBy =
-            Array.map
-                (fun (col: WindowOrderColumn<'e1, 'f1>) ->
-                    { Expr = func col.Expr
-                      Order = col.Order
-                      Nulls = col.Nulls }
-                    : WindowOrderColumn<'e2, 'f2>)
-                orderBy
-
-        AEDistinct(func expr, newOrderBy)
+    | AEAll(exprs, orderBy) -> AEAll(Array.map func exprs, Array.map (mapOrderColumn func) orderBy)
+    | AEDistinct(expr, orderBy) -> AEDistinct(func expr, Array.map (mapOrderColumn func) orderBy)
     | AEStar -> AEStar
 
 let mapWindowClause
     (fieldFunc: FieldExpr<'e1, 'f1> -> FieldExpr<'e2, 'f2>)
-    : WindowClause<'e1, 'f1> -> WindowClause<'e2, 'f2> =
-    fun wnd ->
-        { PartitionBy = Array.map fieldFunc wnd.PartitionBy
-          OrderBy =
-            Array.map
-                (fun (col: WindowOrderColumn<'e1, 'f1>) ->
-                    { Expr = fieldFunc col.Expr
-                      Order = col.Order
-                      Nulls = col.Nulls }
-                    : WindowOrderColumn<'e2, 'f2>)
-                wnd.OrderBy }
+    (wnd: WindowClause<'e1, 'f1>)
+    : WindowClause<'e2, 'f2> =
+    { PartitionBy = Array.map fieldFunc wnd.PartitionBy
+      OrderBy = Array.map (mapOrderColumn fieldFunc) wnd.OrderBy }
 
 let mapScalarFieldType (func: 'e1 -> 'e2) : ScalarFieldType<'e1> -> ScalarFieldType<'e2> =
     function
@@ -1645,9 +1616,9 @@ let rec mapFieldExpr (mapper: FieldExprMapper<'e1, 'f1, 'e2, 'f2>) : FieldExpr<'
             FEMatch(traverse expr, Array.map (fun (cond, e) -> (traverse cond, traverse e)) es, Option.map traverse els)
         | FEJsonArray vals -> FEJsonArray(Array.map traverse vals)
         | FEJsonObject obj -> FEJsonObject(Map.map (fun name -> traverse) obj)
-        | FEFunc(name, args) -> FEFunc(name, Array.map traverse args)
+        | FEFunc(name, args) -> FEFunc(mapper.Function name, Array.map traverse args)
         | FEWindowFunc(name, args, window) ->
-            FEWindowFunc(name, Array.map traverse args, mapWindowClause traverse window)
+            FEWindowFunc(mapper.Function name, Array.map traverse args, mapWindowClause traverse window)
         | FEAggFunc(name, args, filter) ->
             FEAggFunc(name, mapAggExpr traverse (mapper.PreAggregate args), Option.map traverse filter)
         | FESubquery query -> FESubquery(mapper.Query query)
@@ -1686,6 +1657,19 @@ let onlyFieldExprTaskMapper (fieldFunc: 'f1 -> Task<'f2>) : FieldExprTaskMapper<
       PreAggregate = fun agg -> raisef UnexpectedExprException "Unexpected aggregate in expression"
       SubEntity = fun _ _ r -> Task.result r }
 
+let mapTaskOrderColumn
+    (func: FieldExpr<'e1, 'f1> -> Task<FieldExpr<'e2, 'f2>>)
+    (col: OrderColumn<'e1, 'f1>)
+    : Task<OrderColumn<'e2, 'f2>> =
+    task {
+        let! expr = func col.Expr
+
+        return
+            { Expr = expr
+              Order = col.Order
+              Nulls = col.Nulls }
+    }
+
 let mapTaskAggExpr
     (func: FieldExpr<'e1, 'f1> -> Task<FieldExpr<'e2, 'f2>>)
     : AggExpr<'e1, 'f1> -> Task<AggExpr<'e2, 'f2>> =
@@ -1693,65 +1677,29 @@ let mapTaskAggExpr
     | AEAll(exprs, orderBy) ->
         task {
             let! newExprs = Array.mapTask func exprs
-
-            let mapOrderCol (col: WindowOrderColumn<'e1, 'f1>) =
-                task {
-                    let! expr = func col.Expr
-
-                    return
-                        ({ Expr = expr
-                           Order = col.Order
-                           Nulls = col.Nulls }
-                        : WindowOrderColumn<'e2, 'f2>)
-                }
-
-            let! newOrderBy = Array.mapTask mapOrderCol orderBy
+            let! newOrderBy = Array.mapTask (mapTaskOrderColumn func) orderBy
             return AEAll(newExprs, newOrderBy)
         }
     | AEDistinct(expr, orderBy) ->
         task {
             let! newExpr = func expr
-
-            let mapOrderCol (col: WindowOrderColumn<'e1, 'f1>) =
-                task {
-                    let! orderExpr = func col.Expr
-
-                    return
-                        ({ Expr = orderExpr
-                           Order = col.Order
-                           Nulls = col.Nulls }
-                        : WindowOrderColumn<'e2, 'f2>)
-                }
-
-            let! newOrderBy = Array.mapTask mapOrderCol orderBy
+            let! newOrderBy = Array.mapTask (mapTaskOrderColumn func) orderBy
             return AEDistinct(newExpr, newOrderBy)
         }
     | AEStar -> Task.result AEStar
 
 let mapTaskWindowClause
     (fieldFunc: FieldExpr<'e1, 'f1> -> Task<FieldExpr<'e2, 'f2>>)
-    : WindowClause<'e1, 'f1> -> Task<WindowClause<'e2, 'f2>> =
-    fun wnd ->
-        task {
-            let! partitionBy = Array.mapTask fieldFunc wnd.PartitionBy
+    (wnd: WindowClause<'e1, 'f1>)
+    : Task<WindowClause<'e2, 'f2>> =
+    task {
+        let! partitionBy = Array.mapTask fieldFunc wnd.PartitionBy
+        let! orderBy = Array.mapTask (mapTaskOrderColumn fieldFunc) wnd.OrderBy
 
-            let mapOrderCol (col: WindowOrderColumn<'e1, 'f1>) =
-                task {
-                    let! expr = fieldFunc col.Expr
-
-                    return
-                        ({ Expr = expr
-                           Order = col.Order
-                           Nulls = col.Nulls }
-                        : WindowOrderColumn<'e2, 'f2>)
-                }
-
-            let! orderBy = Array.mapTask mapOrderCol wnd.OrderBy
-
-            return
-                { PartitionBy = partitionBy
-                  OrderBy = orderBy }
-        }
+        return
+            { PartitionBy = partitionBy
+              OrderBy = orderBy }
+    }
 
 let mapTaskScalarFieldType (func: 'e1 -> Task<'e2>) : ScalarFieldType<'e1> -> Task<ScalarFieldType<'e2>> =
     function
@@ -1896,16 +1844,16 @@ let iterAggExpr (func: FieldExpr<'e, 'f> -> unit) : AggExpr<'e, 'f> -> unit =
     function
     | AEAll(exprs, orderBy) ->
         Array.iter func exprs
-        Array.iter (fun (col: WindowOrderColumn<'e, 'f>) -> func col.Expr) orderBy
+        Array.iter (fun (col: OrderColumn<'e, 'f>) -> func col.Expr) orderBy
     | AEDistinct(expr, orderBy) ->
         func expr
-        Array.iter (fun (col: WindowOrderColumn<'e, 'f>) -> func col.Expr) orderBy
+        Array.iter (fun (col: OrderColumn<'e, 'f>) -> func col.Expr) orderBy
     | AEStar -> ()
 
 let iterWindowClause (func: FieldExpr<'e, 'f> -> unit) : WindowClause<'e, 'f> -> unit =
     fun wnd ->
         Array.iter func wnd.PartitionBy
-        Array.iter (fun (col: WindowOrderColumn<'e, 'f>) -> func col.Expr) wnd.OrderBy
+        Array.iter (fun (col: OrderColumn<'e, 'f>) -> func col.Expr) wnd.OrderBy
 
 let iterFieldExpr (mapper: FieldExprIter<'e, 'f>) : FieldExpr<'e, 'f> -> unit =
     let rec traverse =
@@ -2316,6 +2264,14 @@ let globalArgumentTypes: Map<ArgumentName, ResolvedArgument> =
           (OzmaQLName "transaction_id", requiredArgument (FTScalar SFTInt)) ]
 
 let globalArgumentsMap = globalArgumentTypes |> Map.mapKeys PGlobal
+
+let requestLinesNumberFunction: FunctionName = OzmaQLName "request_lines_number"
+
+// Functions without arguments that are replaced with global arguments when parsing.
+let globalArgumentFunctions: Map<FunctionName, ArgumentName> =
+    Map.ofList
+        [ (OzmaQLName "now", OzmaQLName "transaction_time")
+          (OzmaQLName "current_theme", OzmaQLName "theme") ]
 
 let allowedAggregateFunctions: Map<FunctionName, SQL.FunctionName> =
     Map.ofList

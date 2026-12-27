@@ -140,7 +140,10 @@ type IContext =
     abstract member GetAnonymousView: bool -> string -> Task<PrefetchedUserView>
     abstract member GetAnonymousCommand: bool -> string -> Task<CompiledCommandExpr>
     abstract member ResolveAnonymousView: bool -> SchemaName option -> string -> Task<PrefetchedUserView>
+    // Events are written when the context is disposed, even if the transaction is rolled back.
     abstract member WriteEvent: EventEntry -> unit
+    // Forgets pending events. Used before a retry, which writes them again.
+    abstract member DiscardEvents: unit -> unit
     abstract member SetAPI: IOzmaDBAPI -> unit
     abstract member FindAction: ActionRef -> Result<ActionScript, exn> option
     abstract member FindTrigger: TriggerRef -> PreparedTrigger option
@@ -287,6 +290,8 @@ type IRequestContext =
     abstract member RunWithSource: EventSource -> (unit -> Task<'a>) -> Task<'a>
     abstract member PretendRole: PretendRoleRequest -> (unit -> Task<'a>) -> Task<Result<'a, PretendErrorInfo>>
     abstract member PretendUser: PretendUserRequest -> (unit -> Task<'a>) -> Task<Result<'a, PretendErrorInfo>>
+    // Only for code that has already checked that the current role is allowed to do this.
+    abstract member RunAsRoot: (unit -> Task<'a>) -> Task<'a>
     abstract member IsPrivileged: bool
 
 [<SerializeAsObject("error")>]
@@ -1046,6 +1051,7 @@ type ValidateErrorKind =
     | [<CaseKey("migration_conflict")>] VEKMigrationConflict
     | [<CaseKey("lock_timeout")>] VEKLockTimeout
     | [<CaseKey("timeout")>] VEKTimeout
+    | [<CaseKey("quota_exceeded")>] VEKQuotaExceeded
     | [<CaseKey("read_only")>] VEKReadOnly
     | [<CaseKey("sql")>] VEKSql
     | [<CaseKey("extension_missing")>] VEKExtensionMissing
@@ -1197,7 +1203,7 @@ type SearchMatch =
       Name: string
       [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
       Entity: string option
-      // Rule part ("select", "update", "delete", "check") for role rules.
+      // Rule part ("select", "update", "delete", "check") for role rules, "fields.<name>.<part>" for field-level ones.
       [<JsonProperty(NullValueHandling = NullValueHandling.Include)>]
       Part: string option
       Line: int
@@ -1294,11 +1300,13 @@ type EmptyRequest =
 
 let emptyRequest = EmptyRequest()
 
-let getReadRole =
+let getReadRoleWithRef =
     function
     | RTRoot -> None
     | RTRole role when role.CanRead -> None
-    | RTRole role -> role.Role
+    | RTRole role -> role.Role |> Option.map (fun resolved -> (role.Ref, resolved))
+
+let getReadRole = getReadRoleWithRef >> Option.map snd
 
 let getWriteRole =
     function

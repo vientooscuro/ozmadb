@@ -17,7 +17,8 @@
       "password": "ozmadb_introspection_test",
       "database": "ozmadb_introspection_test",
       "disableSecurity": true,
-      "isTemplate": false
+      "isTemplate": false,
+      "maxUsers": 20
     },
     "introspection": {
       "allowRawSql": true,

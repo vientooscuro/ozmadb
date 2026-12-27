@@ -30,8 +30,21 @@ OzmaDB uses several system tables stored in the public schema to describe the cu
 - **roles**: Contains a list of roles restricting access to the database.
 - **role_entities**: Contains restrictions set for given roles and entities.
 - **role_column_fields**: Contains restrictions for given roles and entity fields.
+- **role_denied_user_views**: Hides named user views from roles. This is not a data access control: a role can still run the same query as an anonymous view if its entity permissions allow that. Protect rows with `role_entities`.
+- **role_allowed_actions**, **role_allowed_triggers**: Actions and triggers that run with superuser privileges when a given role calls them.
 - **users**: Contains a list of users allowed to access the database.
 - **events**: Contains the event log in the database.
+
+### User-defined types and functions
+
+Rows of **user_types** and **user_functions** contain DDL which OzmaDB executes on every migration, in the order of `priority`. The DDL has to be idempotent:
+
+- use `create or replace function`, or `drop ... if exists` followed by `create`;
+- a statement that fails because the object already exists is skipped with a warning in the log. If you change a plain `create type` or `create function`, the existing object stays as it was.
+
+Statements are executed before the migration, where failures are ignored, and again after it, where a failure cancels the save. So a function can use an entity that is created by the same save.
+
+Queries can't call some built-in functions even when they are written by an administrator. These are functions that run SQL text or read tables by name (`query_to_xml`, `ts_stat`), and functions that work with server files, large objects, replication, backups, advisory locks or settings (`pg_read_file`, `lo_import`, `pg_advisory_lock`, `set_config`). A registered function with the same name is not available either. This is only defence in depth: connect OzmaDB to PostgreSQL with an unprivileged role.
 
 ## Public API
 
@@ -62,6 +75,15 @@ To install OzmaDB, follow these steps:
    ```
 
 3. Follow the setup instructions in the `dev/setup.sh` script.
+
+### Text search indexes
+
+Search in a table with a filter like `name ILIKE '%text%'` needs a trigram index to be fast on large tables. There are two ways to get one:
+
+- add an index with the `trgm` operator class to the entities that need it, for example of the type `gin` with the expression `"name" trgm`;
+- set `ozmaDB.mainFieldSearchIndexes` to `true` in the config to index text main fields of all entities. It is `false` by default.
+
+The indexes are built and dropped on the first start after the setting is changed. Building blocks writes to the indexed tables, and each index slows down inserts and updates.
 
 ## Examples
 

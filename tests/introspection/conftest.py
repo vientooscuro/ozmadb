@@ -27,6 +27,10 @@ def insert(client: httpx.Client, schema: str, name: str, fields: dict) -> int:
     return run_transaction(client, [op])[0]["id"]
 
 
+def delete(client: httpx.Client, schema: str, name: str, id_: int) -> None:
+    run_transaction(client, [{"type": "delete", "entity": {"schema": schema, "name": name}, "id": id_}])
+
+
 def _drop_test_schema(client: httpx.Client) -> None:
     rows = query_rows(client, f"select id from public.schemas where name = '{TEST_SCHEMA}'")
     for (schema_id,) in rows:

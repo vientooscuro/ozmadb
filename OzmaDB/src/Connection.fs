@@ -44,13 +44,13 @@ type DatabaseConnection(loggerFactory: ILoggerFactory, connectionString: string)
     member this.CloseAsync() = connection.CloseAsync()
 
 [<TailCall>]
-let rec private getPostgresException (e: exn) =
+let rec getPostgresException (e: exn) =
     match e with
     | :? PostgresException as perr -> Some perr
     | e when not <| isNull e.InnerException -> getPostgresException e.InnerException
     | _ -> None
 
-let inline private (|IsPostgresException|_|) (e: exn) = getPostgresException e
+let (|IsPostgresException|_|) (e: exn) = getPostgresException e
 
 let inline private tryEFUpdateQuery (f: unit -> Task<'a>) : Task<'a> =
     task {
@@ -218,7 +218,8 @@ let openAndCheckTransaction
             with
             // SQL states:
             // 57P01: terminating connection due to administrator command
-            | :? PostgresException as ex when ex.SqlState = "57P01" ->
+            // It can arrive wrapped by EF Core or `QueryConnection`.
+            | IsPostgresException ex when ex.SqlState = "57P01" ->
                 do! (transaction :> IAsyncDisposable).DisposeAsync()
                 do! (connection :> IAsyncDisposable).DisposeAsync()
                 logger.LogWarning("Stale connection detected, trying to reconnect")

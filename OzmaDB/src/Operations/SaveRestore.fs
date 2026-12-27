@@ -1,5 +1,6 @@
 module OzmaDB.Operations.SaveRestore
 
+open System
 open System.Collections.Generic
 open System.Linq
 open System.ComponentModel
@@ -11,6 +12,9 @@ open System.Runtime.Serialization
 open Microsoft.EntityFrameworkCore
 open Newtonsoft.Json
 open Newtonsoft.Json.Linq
+open YamlDotNet.Core
+open YamlDotNet.Core.Events
+open YamlDotNet.Serialization
 open YamlDotNet.Serialization.NamingConventions
 open FSharpPlus
 
@@ -251,6 +255,13 @@ type private ColumnSourceBuilder(layout: Layout, firstIndex: int) =
                     getKeyColumnSources isSchemaKey path refEntityRef refEntity refConstr
 
                 CVSRef(refEntityRef, sourceRef)
+        // Can only be reached in databases created before `checkSaveRestoredArrays`.
+        | FTArray(SFTReference(refEntityRef, opts)) ->
+            raisef
+                RestoreSchemaException
+                "Array of references to %O in save-restored column %O is not yet supported"
+                refEntityRef
+                fieldRef
         | _ ->
             let idx = firstIndex + columns.Count
             let col = List.rev path
@@ -1643,6 +1654,23 @@ let private userViewsGeneratorEntry = "user_views_generator.mjs"
 
 let private maxSaveRestoreSize = 32L * 1024L * 1024L // 32MB
 
+// Older archives contain an empty list when there are no privileges.
+type private SourcePrivilegesYamlConverter<'ref when 'ref: comparison>() =
+    inherit SimpleTypeConverter<SourcePrivileges<'ref>>()
+
+    override this.ReadTypedYaml(parser: IParser) =
+        match parser.TryConsume<SequenceStart>() with
+        | (true, _) ->
+            ignore <| parser.Consume<SequenceEnd>()
+            SourcePrivileges<'ref>.DefaultValue
+        | (false, _) ->
+            let converter =
+                SpecializedRecordConverter<SourcePrivileges<'ref>>(this) :> IYamlTypeConverter
+
+            downcast converter.ReadYaml(parser, typeof<SourcePrivileges<'ref>>)
+
+    override this.WriteTypedYaml _emitter _value = raise <| NotSupportedException()
+
 let myYamlSerializer =
     makeYamlSerializer
         { defaultYamlSerializerSettings with
@@ -1651,7 +1679,13 @@ let myYamlSerializer =
 let myYamlDeserializer =
     makeYamlDeserializer
         { defaultYamlDeserializerSettings with
-            NamingConvention = CamelCaseNamingConvention.Instance }
+            NamingConvention = CamelCaseNamingConvention.Instance
+            CrutchTypeConverters =
+                fun () ->
+                    seq {
+                        SourcePrivilegesYamlConverter<ActionRef>() :> CrutchTypeConverter
+                        SourcePrivilegesYamlConverter<TriggerRef>() :> CrutchTypeConverter
+                    } }
 
 [<SerializeAsObject("type"); NoEquality; NoComparison>]
 type SavedSchemaData =
@@ -1765,7 +1799,7 @@ let schemasToZipFile (schemas: Map<SchemaName, SavedSchemaData>) (stream: Stream
         match dump.UserViewsGeneratorScript with
         | None -> ()
         | Some script ->
-            useEntry userViewsGeneratorEntry <| fun writer -> writer.Write(script)
+            useEntry userViewsGeneratorEntry <| fun writer -> writer.Write(script.Script)
 
             if script.AllowBroken then
                 let genMeta = { AllowBroken = true }: PrettyUserViewsGeneratorScriptMeta

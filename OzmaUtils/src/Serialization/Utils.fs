@@ -96,6 +96,15 @@ let getUnionEnum (objectType: Type) : UnionEnumInfo option =
             { Cases = Map.ofSeq enumCases
               GetTag = FSharpValue.PreComputeUnionTagReader objectType }
 
+// Records can become optional by providing a default with a static property.
+let private getStaticDefaultValue (objectType: Type) : obj option =
+    if FSharpType.IsRecord objectType then
+        objectType.GetProperty("DefaultValue", BindingFlags.Static ||| BindingFlags.Public)
+        |> Option.ofObj
+        |> Option.map (fun prop -> prop.GetValue null)
+    else
+        None
+
 let getTypeDefaultValue (objectType: Type) : obj option =
     if objectType = typeof<string> then
         None
@@ -135,9 +144,9 @@ let getTypeDefaultValue (objectType: Type) : obj option =
             let emptyArray = Array.CreateInstance(typePars.[0], 0)
             Some <| Activator.CreateInstance(objectType, emptyArray)
         else
-            None
+            getStaticDefaultValue objectType
     else
-        None
+        getStaticDefaultValue objectType
 
 let getPropertyDefaultValue (info: MemberInfo) : obj option =
     match info.GetCustomAttribute<DefaultValueAttribute>() with

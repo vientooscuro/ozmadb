@@ -19,7 +19,6 @@ type ClaimedActionSchedule =
     { Id: int
       Attempts: int
       DueAt: Instant
-      ScheduleType: string
       Action: ActionRef
       Args: JObject }
 
@@ -62,10 +61,7 @@ let private parseClaimedActionSchedule
           Name = parseName 2 }
       DueAt = parseInstant 3
       Attempts = parseInt 4
-      Args = parseArgs 5
-      ScheduleType =
-        match parseName 6 with
-        | OzmaQLName s -> s }
+      Args = parseArgs 5 }
 
 let tryClaimDueActionSchedule
     (query: QueryConnection)
@@ -115,8 +111,7 @@ RETURNING
   s.action_name,
   c.due_at,
   s.attempts,
-  s.args,
-  s.schedule_type
+  s.args
 """
                 schedulesTableName
                 schedulesTableName
@@ -153,35 +148,52 @@ WHERE id = %s
         return ()
     }
 
+/// After the last attempt the run is given up. A daily schedule runs again the next day,
+/// a one-time schedule is disabled and has to be enabled again.
 let failClaimedActionSchedule
     (query: QueryConnection)
-    (scheduleId: int)
-    (attempts: int)
+    (schedule: ClaimedActionSchedule)
+    (maxAttempts: int)
     (error: string)
     (cancellationToken: CancellationToken)
     : Task =
     task {
-        let retrySeconds = min 300 (max 5 (attempts * 5))
-        let maxErrorLength = 3000
+        let errorSql = SQL.renderSqlErrorText error
 
-        let safeError =
-            if String.IsNullOrEmpty(error) then "unknown"
-            elif error.Length <= maxErrorLength then error
-            else error.Substring(0, maxErrorLength)
+        let (q, args) =
+            if schedule.Attempts >= maxAttempts then
+                let q =
+                    sprintf
+                        """
+UPDATE %s
+SET last_run_at = CASE WHEN schedule_type = 'ONCE' THEN last_run_at ELSE @0 END,
+    is_enabled = CASE WHEN schedule_type = 'ONCE' THEN FALSE ELSE is_enabled END,
+    locked_until = NULL,
+    attempts = 0,
+    last_error = %s
+WHERE id = %s
+"""
+                        schedulesTableName
+                        errorSql
+                        (SQL.renderSqlInt schedule.Id)
 
-        let q =
-            sprintf
-                """
+                (q, Map.singleton 0 (SQL.VDateTime schedule.DueAt))
+            else
+                let q =
+                    sprintf
+                        """
 UPDATE %s
 SET locked_until = transaction_timestamp() + make_interval(secs => %s),
     last_error = %s
 WHERE id = %s
 """
-                schedulesTableName
-                (SQL.renderSqlInt retrySeconds)
-                (SQL.renderSqlString safeError)
-                (SQL.renderSqlInt scheduleId)
+                        schedulesTableName
+                        (SQL.renderSqlInt (min 300 (schedule.Attempts * 5)))
+                        errorSql
+                        (SQL.renderSqlInt schedule.Id)
 
-        let! _ = query.ExecuteNonQuery q Map.empty cancellationToken
+                (q, Map.empty)
+
+        let! _ = query.ExecuteNonQuery q args cancellationToken
         return ()
     }
