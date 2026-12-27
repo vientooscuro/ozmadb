@@ -293,26 +293,135 @@ def test_rolled_back_changes_are_not_scheduled(client, clean_tasks):
     assert task_queue() == []
 
 
-def test_changing_a_trigger_updates_the_queue(client, clean_tasks):
-    future = insert(client, SCHEMA, "tasks", due=instant(300))
-    fired = insert(client, SCHEMA, "tasks", due=instant(-300))
-    wait_for(lambda: len(task_queue("fired")) == 1)
-    (trigger,) = rows(client, "select id from public.triggers where name = 'on_due'")
+def change_trigger(client, id, **fields):
     entity = {"schema": "public", "name": "triggers"}
+    transaction(client, {"type": "update", "entity": entity, "id": id, "fields": fields})
 
-    def change(**fields):
-        transaction(client, {"type": "update", "entity": entity, "id": trigger[0], "fields": fields})
 
-    change(on_time_offset_value=2)
+@pytest.fixture
+def on_due(client):
+    """Id of the trigger on tasks. Its settings are restored after the test."""
+    ((id,),) = rows(client, "select id from public.triggers where name = 'on_due'")
+    yield id
+    change_trigger(client, id, name="on_due", on_time_fields=["due"], on_time_offset_value=1)
+
+
+def test_changing_a_trigger_updates_the_queue(client, clean_tasks, on_due):
+    future = insert(client, SCHEMA, "tasks", due=instant(300))
+    # Fires at once because of the offset, although its time is still ahead.
+    fired = insert(client, SCHEMA, "tasks", due=instant(30))
+    wait_for(lambda: [row[0] for row in task_queue("fired")] == [fired])
+
+    change_trigger(client, on_due, on_time_offset_value=2)
     assert task_queue() == [[future, "tasks", 180]]
 
     # Without the trigger nothing is scheduled. When it is back, only future rows are.
-    change(on_time_fields=[])
+    change_trigger(client, on_due, on_time_fields=[])
     assert task_queue() == []
-    past = insert(client, SCHEMA, "tasks", due=instant(-60))
-    change(on_time_fields=["due"], on_time_offset_value=1)
+    insert(client, SCHEMA, "tasks", due=instant(-60))
+    change_trigger(client, on_due, on_time_fields=["due"], on_time_offset_value=1)
     assert task_queue() == [[future, "tasks", 240]]
-    assert fired != past
+
+    # Without the offset the fired row is due in the future, but it must not run twice.
+    change_trigger(client, on_due, on_time_fields=[])
+    change_trigger(client, on_due, on_time_fields=["due"], on_time_offset_value=0)
+    assert task_queue() == [[future, "tasks", 300]]
+
+
+def test_renaming_a_trigger_moves_future_tasks(client, clean_tasks, on_due):
+    future = insert(client, SCHEMA, "tasks", due=instant(300))
+    insert(client, SCHEMA, "tasks", due=instant(-300))
+    wait_for(lambda: len(task_queue("fired")) == 1)
+
+    change_trigger(client, on_due, name="on_due_renamed")
+    assert task_queue() == [[future, "tasks", 240]]
+    names = "select distinct trigger_name from public.time_trigger_tasks where root_entity_name = 'tasks'"
+    assert queue_rows(names) == [["on_due_renamed"]]
+    assert task_queue("fired") == []
+
+
+def test_several_triggers_on_one_field(client, clean_tasks, on_due):
+    task = insert(client, SCHEMA, "tasks", due=instant(300))
+    sub_task = insert(client, SCHEMA, "sub_tasks", due=instant(400))
+    columns = ("schema_id", "trigger_entity_id", "time", "procedure")
+    ((*values,),) = rows(client, f"select {', '.join(columns)} from public.triggers where id = {on_due}")
+    fields = dict(zip(columns, values))
+    second = insert(
+        client, "public", "triggers", name="on_due_later", on_time_fields=["due"], on_time_offset_value=30, **fields
+    )
+    try:
+        assert sorted(task_queue()) == [
+            [task, "tasks", 240],
+            [task, "tasks", 270],
+            [sub_task, "sub_tasks", 340],
+            [sub_task, "sub_tasks", 370],
+        ]
+        change_trigger(client, on_due, on_time_offset_value=2)
+        assert sorted(task_queue())[:2] == [[task, "tasks", 180], [task, "tasks", 270]]
+    finally:
+        transaction(client, {"type": "delete", "entity": {"schema": "public", "name": "triggers"}, "id": second})
+    assert sorted(task_queue()) == [[task, "tasks", 180], [sub_task, "sub_tasks", 280]]
+
+
+def test_changing_a_trigger_does_not_sync_other_tables(client, clean_tasks, on_due):
+    id = insert(client, SCHEMA, "events", start_at=instant(300))
+    query = f"select field_name from public.time_trigger_tasks where event_entity_name = 'events' and row_id = {id}"
+    assert queue_rows(query) == [["start_at"]]
+    with psycopg.connect(DATABASE_URL) as conn:
+        conn.execute(f"delete from public.time_trigger_tasks where event_entity_name = 'events' and row_id = {id}")
+
+    change_trigger(client, on_due, on_time_offset_value=2)
+    assert queue_rows(query) == []
+    transaction(client, {"type": "delete", "entity": {"schema": SCHEMA, "name": "events"}, "id": id})
+
+
+def test_truncate_clears_the_queue(client, clean_tasks):
+    insert(client, SCHEMA, "tasks", due=instant(300))
+    insert(client, SCHEMA, "sub_tasks", due=instant(-300))
+    wait_for(lambda: len(task_queue("fired")) == 1)
+    assert len(task_queue()) == 1
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        conn.execute(f"truncate {SCHEMA}.tasks")
+    assert task_queue() == []
+    assert task_queue("fired") == []
+
+
+def test_time_fields_of_system_entities_are_refused(client):
+    ((schema_id,),) = rows(client, f"select id from public.schemas where name = '{SCHEMA}'")
+    ((entity_id,),) = rows(
+        client, "select id from public.entities where name = 'action_schedules' and schema_id=>name = 'public'"
+    )
+    fields = {
+        "schema_id": schema_id,
+        "trigger_entity_id": entity_id,
+        "name": "on_schedule",
+        "time": "AFTER",
+        "on_time_fields": ["run_at"],
+        "procedure": "export default async function handler(event) {}",
+    }
+    op = {"type": "insert", "entity": {"schema": "public", "name": "triggers"}, "fields": fields}
+    resp = client.post("/transaction/", json={"operations": [op]})
+    assert resp.status_code != 200
+    assert "not supported for system entities" in resp.text
+
+    # It can still be saved as broken, and does nothing then.
+    trigger = insert(client, "public", "triggers", allow_broken=True, **fields)
+    try:
+        schedule = insert(
+            client,
+            "public",
+            "action_schedules",
+            schema_id=schema_id,
+            name="never",
+            action_name="mute",
+            schedule_type="ONCE",
+            run_at=instant(6000),
+        )
+        assert queue_rows("select id from public.time_trigger_tasks where root_entity_schema = 'public'") == []
+        transaction(client, {"type": "delete", "entity": {"schema": "public", "name": "action_schedules"}, "id": schedule})
+    finally:
+        transaction(client, {"type": "delete", "entity": {"schema": "public", "name": "triggers"}, "id": trigger})
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
