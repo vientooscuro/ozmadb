@@ -1122,6 +1122,23 @@ for insert into
                 let mutable commitCancellationToken = initialCancellationToken
                 let mutable hasExternalEffects = false
 
+                // `oldState` may be stale, and DDL must not be planned from it then. `FOR UPDATE` also raises a
+                // serialization error if the version was changed after our snapshot; either way the whole request
+                // is retried with the new state.
+                let checkStateIsCurrent () =
+                    task {
+                        lastVersionCheck <- 0L
+
+                        match!
+                            transaction.Connection.Query.ExecuteValueQuery
+                                "SELECT value FROM public.state WHERE name = @0 FOR UPDATE"
+                                (Map.singleton 0 (SQL.VString versionField))
+                                cancellationToken
+                        with
+                        | Some(_, _, SQL.VString version) when version = string oldState.Version -> ()
+                        | _ -> raise <| ConcurrentUpdateException("Database was migrated by another instance")
+                    }
+
                 let migrate () =
                     task {
                         let! localSuccess = cachedStateLock.WaitAsync(0)
@@ -1139,6 +1156,8 @@ for insert into
                             | None -> failwith "Impossible"
                             | Some(lockName, lockRet, SQL.VBool true) -> ()
                             | _ -> raise <| ContextException(GEMigrationConflict)
+
+                            do! checkStateIsCurrent ()
 
                             logger.LogInformation("Starting migration")
                             // Careful here not to evaluate user views before we do migration.
