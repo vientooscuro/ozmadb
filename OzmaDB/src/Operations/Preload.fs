@@ -12,11 +12,11 @@ open FSharpPlus
 open System.Security.Cryptography
 
 open OzmaDB.OzmaUtils
-open OzmaDB.Objects.Types
 open OzmaDB.SQL.Meta
 open OzmaDB.SQL.Migration
 open OzmaDB.OzmaQL.AST
 open OzmaDB.OzmaQL.Resolve
+open OzmaDB.Objects.Types
 open OzmaDB.Layout.System
 open OzmaDB.Layout.Types
 open OzmaDB.Layout.Schema
