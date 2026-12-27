@@ -715,7 +715,15 @@ let initialMigratePreload
                     return! updatePermissions conn.System permissions cancellationToken
                 with e ->
                     // Maybe we'll get a better error
-                    let perms = resolvePermissions preloadLayout emptyHasUserView false permissions
+                    let perms =
+                        resolvePermissions
+                            logger
+                            (Map.keysSet preload.Schemas)
+                            preloadLayout
+                            emptyHasUserView
+                            false
+                            permissions
+
                     return reraise' e
             }
 

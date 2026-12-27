@@ -163,6 +163,9 @@ type ContextCacheParams =
 type ContextCacheStore(cacheParams: ContextCacheParams) =
     let preload = cacheParams.Preload.Preload
     let logger = cacheParams.LoggerFactory.CreateLogger<ContextCacheStore>()
+
+    let resolvePermissions = resolvePermissions logger (Map.keysSet preload.Schemas)
+
     // FIXME: random values. Also we want to move these somewhere else, too much logic in this class.
     let anonymousViewsCache =
         FluidCache<AnonymousUserView>(
