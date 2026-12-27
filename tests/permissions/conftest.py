@@ -1,6 +1,7 @@
 import io
 import os
 import zipfile
+from contextlib import contextmanager
 
 import httpx
 import psycopg
@@ -57,6 +58,11 @@ class Api:
         body = {"args": args or {}, "pretendRole": {"schema": SCHEMA, "name": role}}
         return self.client.post(f"/views/by_name/{view.replace('.', '/')}/entries", json=body)
 
+    def anonymous_as(self, role, query, args=None):
+        """Response of an anonymous query sent by a user, which can't use superuser roles."""
+        body = {"query": query, "args": args or {}, "pretendRole": {"schema": SCHEMA, "name": role}}
+        return self.client.post("/views/anonymous/entries", json=body)
+
     def call_as(self, role, op, *args):
         """Response of an action that makes a single API call with permissions of the role."""
         body = {"role": role, "op": op, "args": args}
@@ -110,8 +116,8 @@ def client():
         yield client
 
 
-@pytest.fixture
-def api(client):
+@contextmanager
+def make_api(client):
     api = Api(client)
     api.drop_schemas(SCHEMA, GENERATED)
     api.schema_id = api.insert("schemas", name=SCHEMA)
@@ -126,15 +132,21 @@ def api(client):
         return id
 
     api.entities = {}
-    api.entities["y_secret"] = entity("y_secret", name="string")
+    api.entities["y_secret"] = entity("y_secret", name="string", code="string")
     api.entities["x_public"] = entity("x_public", title="string", secret=f"reference({SCHEMA}.y_secret)")
     # Children are sorted before their parents.
-    api.entities["z_parent"] = entity("z_parent", name="string")
+    api.entities["z_parent"] = entity("z_parent", name="string", hidden="string")
     api.entities["a_child"] = entity("a_child", parent_id=api.entities["z_parent"], extra="string")
     api.entities["n_abstract"] = entity("n_abstract", is_abstract=True, name="string")
     api.entities["b_concrete"] = entity("b_concrete", parent_id=api.entities["n_abstract"], extra="string")
     yield api
     api.drop_schemas(SCHEMA, GENERATED)
+
+
+@pytest.fixture
+def api(client):
+    with make_api(client) as api:
+        yield api
 
 
 @pytest.fixture
