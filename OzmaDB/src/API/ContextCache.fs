@@ -1123,6 +1123,11 @@ for insert into
     // Stopwatch timestamp of the last time the state version was actually read from the database.
     let mutable lastVersionCheck = 0L
 
+    let replaceState (recreated: bool) (newState: CachedState) =
+        clearCaches ()
+        cachedState <- Some newState
+        realtime.Migrate(newState.Version, force = recreated)
+
     let openConnection (cancellationToken: CancellationToken) : Task<DatabaseConnection> =
         task {
             let connection =
@@ -1189,11 +1194,11 @@ for insert into
                             if not needsMigration then
                                 match! rebuildFromDatabase transaction ver cancellationToken with
                                 | None -> ()
-                                | Some newState -> cachedState <- Some newState
+                                | Some newState -> replaceState false newState
                             else
                                 match! coldRebuildFromDatabase transaction cancellationToken with
                                 | None -> ()
-                                | Some newState -> cachedState <- Some newState
+                                | Some newState -> replaceState false newState
                         }
 
                 return! getCachedState cancellationToken
@@ -1207,15 +1212,14 @@ for insert into
 
                                 match! rebuildFromDatabase transaction ver cancellationToken with
                                 | None -> ()
-                                | Some newState ->
-                                    clearCaches ()
-                                    cachedState <- Some newState
-                                    realtime.Migrate(newState.Version)
+                                | Some newState -> replaceState false newState
                             }
 
                     return! getCachedState cancellationToken
                 else
                     lastVersionCheck <- Stopwatch.GetTimestamp()
+                    // Another store of the same database can have left the shared feed on a different version.
+                    realtime.Migrate(ver)
                     do! (transaction :> IAsyncDisposable).DisposeAsync()
                     return (transaction.Connection, oldState)
             | (_, None)
@@ -1228,10 +1232,7 @@ for insert into
 
                             match! coldRebuildFromDatabase transaction cancellationToken with
                             | None -> ()
-                            | Some newState ->
-                                clearCaches ()
-                                cachedState <- Some newState
-                                realtime.Migrate(newState.Version)
+                            | Some newState -> replaceState true newState
                         }
 
                 return! getCachedState cancellationToken
@@ -1761,18 +1762,14 @@ for insert into
                                   UserMeta = wantedUserMeta
                                   PgFunctions = pgFunctions }
 
-                            clearCaches ()
-
                             if not <| Array.isEmpty migration then
                                 // There is no way to force-clear prepared statements for all connections in the pool, so we clear the pool itself instead.
                                 NpgsqlConnection.ClearPool(transaction.Connection.Connection)
 
-                            cachedState <-
-                                Some
-                                    { Version = newVersion
-                                      Context = newState }
-
-                            realtime.Migrate(newVersion)
+                            replaceState
+                                false
+                                { Version = newVersion
+                                  Context = newState }
                         finally
                             ignore <| cachedStateLock.Release()
                     }
