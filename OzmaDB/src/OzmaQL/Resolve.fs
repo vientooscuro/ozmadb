@@ -2281,54 +2281,63 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
 
             renameFields fieldNames results
 
-    let rewriteSingleResultSetFunctionSelect (query: ParsedSingleSelectExpr) : ParsedSingleSelectExpr =
-        let isSimpleSelectWithoutClauses =
-            not query.Distinct
-            && Option.isNone query.From
-            && Option.isNone query.Where
-            && Array.isEmpty query.GroupBy
-            && Array.isEmpty query.OrderLimit.OrderBy
-            && Option.isNone query.OrderLimit.Limit
-            && Option.isNone query.OrderLimit.Offset
+    // `SELECT generate_series(...)` without other clauses.
+    let (|SetFunctionSelect|_|) (query: ParsedSingleSelectExpr) =
+        match query with
+        | { Distinct = false
+            From = None
+            Where = None
+            GroupBy = [||]
+            OrderLimit = { OrderBy = [||]
+                           Limit = None
+                           Offset = None }
+            Results = [| QRExpr({ Result = FEFunc(funcName, args) } as col) |] } when
+            Map.containsKey funcName allowedTableFunctions
             && Map.isEmpty query.Attributes
+            && Map.isEmpty col.Attributes
+            ->
+            Some(col, funcName, args)
+        | _ -> None
 
-        if not isSimpleSelectWithoutClauses then
-            query
-        else
-            match query.Results with
-            | [| QRExpr({ Alias = outAlias
-                          Attributes = attrs
-                          Result = FEFunc(funcName, args) } as col) |] when
-                Map.containsKey funcName allowedTableFunctions && Map.isEmpty attrs
-                ->
-                let outName = Option.defaultValue funcName outAlias
-                let sourceAlias = OzmaQLName "__setfn"
-                let sourceEntity = { Schema = None; Name = sourceAlias }: EntityRef
+    // As in SQL, functions in FROM can always refer to the previous FROM items.
+    let isTableFunction: ParsedTableExpr -> bool =
+        function
+        | TETableFunc _
+        | TESelect { CTEs = None
+                     Tree = SSelect(SetFunctionSelect _) } -> true
+        | _ -> false
 
-                let sourceField =
-                    { Entity = Some sourceEntity
-                      Name = outName }
-                    : FieldRef
+    let rewriteSingleResultSetFunctionSelect (query: ParsedSingleSelectExpr) : ParsedSingleSelectExpr =
+        match query with
+        | SetFunctionSelect(col, funcName, args) ->
+            let outName = Option.defaultValue funcName col.Alias
+            let sourceAlias = OzmaQLName "__setfn"
+            let sourceEntity = { Schema = None; Name = sourceAlias }: EntityRef
 
-                let sourceRef: LinkedFieldRef =
-                    { Ref = VRColumn sourceField
-                      Path = [||]
-                      AsRoot = false }
+            let sourceField =
+                { Entity = Some sourceEntity
+                  Name = outName }
+                : FieldRef
 
-                let rewrittenCol = { col with Result = FERef sourceRef }
+            let sourceRef: LinkedFieldRef =
+                { Ref = VRColumn sourceField
+                  Path = [||]
+                  AsRoot = false }
 
-                let rewrittenFrom: ParsedFromExpr =
-                    FTableExpr
-                        { Alias =
-                            { Name = sourceAlias
-                              Fields = Some [| outName |] }
-                          Lateral = false
-                          Expression = TETableFunc(funcName, args) }
+            let rewrittenCol = { col with Result = FERef sourceRef }
 
-                { query with
-                    Results = [| QRExpr rewrittenCol |]
-                    From = Some rewrittenFrom }
-            | _ -> query
+            let rewrittenFrom: ParsedFromExpr =
+                FTableExpr
+                    { Alias =
+                        { Name = sourceAlias
+                          Fields = Some [| outName |] }
+                      Lateral = false
+                      Expression = TETableFunc(funcName, args) }
+
+            { query with
+                Results = [| QRExpr rewrittenCol |]
+                From = Some rewrittenFrom }
+        | _ -> query
 
     let fromEntityMapping (ctx: Context) (isInner: bool) (entity: ParsedFromEntity) : FromEntityMappingInfo =
         let fromEntityId = nextFromEntityId ()
@@ -3423,7 +3432,8 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
 
             (fromInfo, FEntity newEntity)
         | FTableExpr tab ->
-            let localCtx = if tab.Lateral then addFromToContext fromInfo ctx else ctx
+            let isLateral = tab.Lateral || isTableFunction tab.Expression
+            let localCtx = if isLateral then addFromToContext fromInfo ctx else ctx
             let fromEntityId = nextFromEntityId ()
 
             let (fromInfo, newExpr) =
@@ -3581,9 +3591,17 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                     let fromInfo = unionFromExprInfo fromInfo myFromInfo
                     (fromInfo, TETypeDomain(relaxFieldType resType, flags))
 
+            let newAlias =
+                match tab.Expression with
+                // PostgreSQL would name the column after the alias.
+                | TETableFunc(funcName, _) when Option.isNone tab.Alias.Fields ->
+                    { tab.Alias with
+                        Fields = Some [| funcName |] }
+                | _ -> tab.Alias
+
             let newTab =
-                { Alias = tab.Alias
-                  Lateral = tab.Lateral
+                { Alias = newAlias
+                  Lateral = isLateral
                   Expression = newExpr }
 
             (fromInfo, FTableExpr newTab)
@@ -3604,15 +3622,7 @@ type private QueryResolver(callbacks: ResolveCallbacks, findArgument: FindArgume
                 | Cross -> isInner
                 | _ -> false
 
-            let (infoB, newB) =
-                try
-                    resolveFromExpr ctx infoA isInner2 flags join.B
-                with :? QueryResolveException as e when join.Type = Cross && e.Message.StartsWith("Unknown field:") ->
-                    match join.B with
-                    | FTableExpr tab when not tab.Lateral ->
-                        let lateralTab = { tab with Lateral = true }
-                        resolveFromExpr ctx infoA isInner2 flags (FTableExpr lateralTab)
-                    | _ -> reraise ()
+            let (infoB, newB) = resolveFromExpr ctx infoA isInner2 flags join.B
 
             let localCtx = addFromToContext infoB ctx
 

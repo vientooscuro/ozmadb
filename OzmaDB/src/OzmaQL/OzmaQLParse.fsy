@@ -644,12 +644,9 @@ FromEntityName:
     |         { None }
     | AS Name { Some $2 }
 
-OnlyEntity:
-    |      { false }
-    | ONLY { true }
-
 FromEntity:
-    | OnlyEntity EntityRef FromEntityRole FromEntityName { { Ref = $2; Only = $1; AsRoot = $3; Alias = $4; Extra = ObjectMap.empty } }
+    | EntityRef FromEntityRole FromEntityName      { { Ref = $1; Only = false; AsRoot = $2; Alias = $3; Extra = ObjectMap.empty } }
+    | ONLY EntityRef FromEntityRole FromEntityName { { Ref = $2; Only = true; AsRoot = $3; Alias = $4; Extra = ObjectMap.empty } }
 
 FromTableExpr:
     | TableExpr SubSelectAlias { { Lateral = false; Expression = $1; Alias = $2 } }
@@ -657,6 +654,7 @@ FromTableExpr:
 
 TableExpr:
     | SelectWithParens                                      { TESelect $1 }
+    | Name ParenedExprList                                  { TETableFunc ($1, $2) }
     | DOMAIN OF LinkedFieldRef DomainExprInfo               { TEDomain ($3, $4) }
     | DOMAIN OF FIELD Name DOT Name DomainExprInfo          { TEFieldDomain ({ Schema = None; Name = $4 }, $6, $7) }
     | DOMAIN OF FIELD Name DOT Name DOT Name DomainExprInfo { TEFieldDomain ({ Schema = Some $4; Name = $6 }, $8, $9) }
