@@ -125,7 +125,6 @@ def client():
 
     events_id = entity("events", start_at="datetime", end_at="datetime", title="string")
     entity("log", field="string")
-    failing_id = entity("failing", start_at="datetime")
     entity("counter", value="int")
     secrets_id = entity("secrets", name="string", owner="string")
 
@@ -143,6 +142,15 @@ def client():
 }}""",
     )
 
+    entity_ref = f"{{ schema: '{SCHEMA}', name: 'counter' }}"
+    increment = f"""
+    const rows = (await OzmaDB.getUserView({{ type: 'anonymous', query: 'select id, value from {SCHEMA}.counter' }})).result.rows;
+    const [id, value] = rows[0].values.map(v => v.value);
+    await OzmaDB.updateEntry({entity_ref}, id, {{ value: value + 1 }});
+"""
+    action("request_and_increment", "await OzmaDB.httpRequest({ method: args.method, url: args.url, retries: 0 });" + increment)
+    action("enqueue", "await OzmaDB.enqueueHttpRequest({ url: args.url, body: args.body, maxRetries: args.maxRetries });")
+    failing_id = entity("failing", start_at="datetime")
     insert(
         client,
         "public",
@@ -155,14 +163,6 @@ def client():
         procedure="export default async function handler(event) { throw new Error('Expected failure'); }",
     )
 
-    entity_ref = f"{{ schema: '{SCHEMA}', name: 'counter' }}"
-    increment = f"""
-    const rows = (await OzmaDB.getUserView({{ type: 'anonymous', query: 'select id, value from {SCHEMA}.counter' }})).result.rows;
-    const [id, value] = rows[0].values.map(v => v.value);
-    await OzmaDB.updateEntry({entity_ref}, id, {{ value: value + 1 }});
-"""
-    action("request_and_increment", "await OzmaDB.httpRequest({ method: args.method, url: args.url, retries: 0 });" + increment)
-    action("enqueue", "await OzmaDB.enqueueHttpRequest({ url: args.url, body: args.body, maxRetries: args.maxRetries });")
     action("request", "return await OzmaDB.httpRequest(args);")
     action("fail", "throw new Error('Expected failure');")
     # The request gives the test time to make a conflicting change.
