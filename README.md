@@ -33,6 +33,17 @@ OzmaDB uses several system tables stored in the public schema to describe the cu
 - **users**: Contains a list of users allowed to access the database.
 - **events**: Contains the event log in the database.
 
+### User-defined types and functions
+
+Rows of **user_types** and **user_functions** contain DDL which OzmaDB executes on every migration, in the order of `priority`. The DDL has to be idempotent:
+
+- use `create or replace function`, or `drop ... if exists` followed by `create`;
+- a statement that fails because the object already exists is skipped with a warning in the log. If you change a plain `create type` or `create function`, the existing object stays as it was.
+
+Statements are executed before the migration, where failures are ignored, and again after it, where a failure cancels the save. So a function can use an entity that is created by the same save.
+
+Queries can't call functions that work with server files, processes or large objects, such as `pg_read_file`, `pg_sleep` or `lo_import`, even when they are written by an administrator.
+
 ## Public API
 
 OzmaDB provides a public API through which you can interact directly with your data. This API is used by FunApp and can be leveraged for custom solutions. Note that the API is currently not in a stable version.

@@ -1067,33 +1067,30 @@ for insert into
                             if forceAllowBroken then
                                 do! checkBrokenLayout logger true preload transaction layout cancellationToken
 
+                            let! userDefinedDDL =
+                                task {
+                                    try
+                                        return! loadUserDefinedDDL transaction cancellationToken
+                                    with e ->
+                                        return
+                                            raise
+                                            <| ContextException(
+                                                GEMigration(
+                                                    "Failed to load user-defined DDL registry: " + fullUserMessage e
+                                                ),
+                                                e
+                                            )
+                                }
+
                             // Apply user-defined DDL prelude before migration so dependent schema operations can succeed.
-                            try
-                                do! applyUserDefinedDDL transaction cancellationToken
-                            with e ->
-                                raise
-                                <| ContextException(
-                                    GEMigration(
-                                        "Failed to apply user-defined DDL (pre-migration): " + fullUserMessage e
-                                    ),
-                                    e
-                                )
+                            // It may itself depend on the migration, so failures only matter after it.
+                            do! tryApplyUserDefinedDDL logger transaction userDefinedDDL cancellationToken
 
                             // Actually migrate.
                             let (newAssertions, wantedLayoutMeta) =
                                 buildFullLayoutMeta cacheParams.MainFieldSearchIndexes layout (filterUserLayout layout)
 
-                            let! protectedFunctions =
-                                try
-                                    getProtectedUserFunctions transaction cancellationToken
-                                with e ->
-                                    raise
-                                    <| ContextException(
-                                        GEMigration(
-                                            "Failed to load user-defined function registry: " + fullUserMessage e
-                                        ),
-                                        e
-                                    )
+                            let protectedFunctions = getProtectedUserFunctions userDefinedDDL
 
                             let migration =
                                 planDatabaseMigration oldState.Context.UserMeta wantedLayoutMeta
@@ -1113,7 +1110,7 @@ for insert into
 
                             // Re-apply user-defined registry after migration to keep DDL in sync.
                             try
-                                do! applyUserDefinedDDL transaction cancellationToken
+                                do! applyUserDefinedDDL logger transaction userDefinedDDL cancellationToken
                             with e ->
                                 raise
                                 <| ContextException(
