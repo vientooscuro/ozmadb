@@ -4,9 +4,11 @@ open System
 open System.Collections.Generic
 open System.Runtime.CompilerServices
 open System.Data
+open System.Diagnostics
 open System.IO
 open System.Text
 open System.Text.RegularExpressions
+open System.Threading
 open System.Threading.Tasks
 open Newtonsoft.Json
 open Newtonsoft.Json.Linq
@@ -265,8 +267,7 @@ type private JSSource =
 [<NoEquality; NoComparison>]
 type private DependencyIndex =
     { Fields: Dictionary<ResolvedFieldRef, MutableHashSet<DependencyItem>>
-      Entities: Dictionary<ResolvedEntityRef, MutableHashSet<DependencyItem>>
-      JSSources: JSSource[] }
+      Entities: Dictionary<ResolvedEntityRef, MutableHashSet<DependencyItem>> }
 
 // Every state version change produces a new layout, so the layout instance identifies the indexed state.
 let private dependencyIndexes = ConditionalWeakTable<Layout, DependencyIndex>()
@@ -303,7 +304,6 @@ let private buildDependencyIndex
     (layout: Layout)
     (userViews: DryRun.PrefetchedUserViews)
     (permissions: PermissionsTypes.Permissions)
-    (jsSources: JSSource[])
     : DependencyIndex =
     let fields = Dictionary<ResolvedFieldRef, MutableHashSet<DependencyItem>>()
     let entities = Dictionary<ResolvedEntityRef, MutableHashSet<DependencyItem>>()
@@ -398,9 +398,7 @@ let private buildDependencyIndex
 
                                 addUsed item used
 
-    { Fields = fields
-      Entities = entities
-      JSSources = jsSources }
+    { Fields = fields; Entities = entities }
 
 let private loadJSSources (ctx: IContext) : Task<JSSource[]> =
     task {
@@ -455,6 +453,18 @@ let private loadJSSources (ctx: IContext) : Task<JSSource[]> =
         return Seq.concat [ actionSources; triggerSources; moduleSources ] |> Seq.toArray
     }
 
+let private jsSourcesCache = ConditionalWeakTable<Layout, JSSource[]>()
+
+let private getJSSources (ctx: IContext) : Task<JSSource[]> =
+    task {
+        match jsSourcesCache.TryGetValue ctx.Layout with
+        | (true, sources) -> return sources
+        | (false, _) ->
+            let! sources = loadJSSources ctx
+            jsSourcesCache.AddOrUpdate(ctx.Layout, sources)
+            return sources
+    }
+
 let private jsMatches (sources: JSSource[]) (word: string) : DependencyItem seq =
     let regex = Regex(@"\b" + Regex.Escape word + @"\b")
 
@@ -478,8 +488,6 @@ let private sortDependencies (items: DependencyItem seq) : DependencyItem[] =
     |> Set.ofSeq
     |> Seq.sortBy (fun i -> (i.Kind, i.Schema, i.Name, dependencyLine i, i.Detail, i.Entity))
     |> Seq.toArray
-
-let private searchSourcesCache = ConditionalWeakTable<Layout, JSSource[]>()
 
 // Stored source texts of metadata objects, so match positions can be used to patch them.
 let private loadMetadataSources (ctx: IContext) : Task<JSSource[]> =
@@ -551,6 +559,14 @@ let private loadMetadataSources (ctx: IContext) : Task<JSSource[]> =
                                               Name = allowedEntityName }
                                     )
 
+                                let fieldParts =
+                                    allowed.Fields
+                                    |> Map.toSeq
+                                    |> Seq.collect (fun (fieldName, field) ->
+                                        [ (sprintf "fields.%O.select" fieldName, field.Select)
+                                          (sprintf "fields.%O.update" fieldName, field.Update)
+                                          (sprintf "fields.%O.check" fieldName, field.Check) ])
+
                                 let parts =
                                     Seq.append
                                         [ ("select", allowed.Select)
@@ -561,14 +577,6 @@ let private loadMetadataSources (ctx: IContext) : Task<JSSource[]> =
 
                                 for (part, text) in parts do
                                     match text with
-                                let fieldParts =
-                                    allowed.Fields
-                                    |> Map.toSeq
-                                    |> Seq.collect (fun (fieldName, field) ->
-                                        [ (sprintf "fields.%O.select" fieldName, field.Select)
-                                          (sprintf "fields.%O.update" fieldName, field.Update)
-                                          (sprintf "fields.%O.check" fieldName, field.Check) ])
-
                                     | Some text ->
                                         yield source "role_rule" schemaName (string roleName) entityStr (Some part) text
                                     | None -> ()
@@ -580,93 +588,136 @@ let private loadMetadataSources (ctx: IContext) : Task<JSSource[]> =
 let private maxExcerptLength = 240
 let private regexTimeout = TimeSpan.FromMilliseconds 500.0
 
-exception private SearchTimeout
+let private searchSourcesCache = ConditionalWeakTable<Layout, JSSource[]>()
 
-let private lineStarts (text: string) : int[] =
-    seq {
-        yield 0
+// All searchable sources in the order of search results, so that a search can stop at its limit.
+let private getSearchSources (ctx: IContext) : Task<JSSource[]> =
+    task {
+        match searchSourcesCache.TryGetValue ctx.Layout with
+        | (true, sources) -> return sources
+        | (false, _) ->
+            let! jsSources = getJSSources ctx
+            let! metadataSources = loadMetadataSources ctx
 
-        for i in 0 .. text.Length - 1 do
-            if text.[i] = '\n' then
-                yield i + 1
+            let sources =
+                Array.append jsSources metadataSources
+                |> Array.sortBy (fun s -> (s.Item.Kind, s.Item.Schema, s.Item.Name, s.Item.Detail, s.Item.Entity))
+
+            searchSourcesCache.AddOrUpdate(ctx.Layout, sources)
+            return sources
     }
-    |> Seq.toArray
 
-// Returns (index, length) of every occurrence.
-let private findOccurrences (regex: Regex option) (query: string) (comparison: StringComparison) (text: string) =
+type private SourceSearchResult =
+    | SSRCompleted
+    | SSRLimitReached
+    | SSRTimedOut
+
+// Lazily returns the index of every occurrence. Empty regex matches are returned as -1.
+let private findOccurrences (regex: Regex option) (req: SearchRequest) (text: string) : int seq =
     match regex with
     | Some regex ->
-        try
-            regex.Matches text
-            |> Seq.filter (fun m -> m.Length > 0)
-            |> Seq.map (fun m -> (m.Index, m.Length))
-            |> Seq.toArray
-        with :? RegexMatchTimeoutException ->
-            raise SearchTimeout
+        seq {
+            let mutable m = regex.Match text
+
+            while m.Success do
+                yield (if m.Length > 0 then m.Index else -1)
+                m <- m.NextMatch()
+        }
     | None ->
-        let result = List<int * int>()
-        let mutable idx = text.IndexOf(query, comparison)
+        let comparison =
+            if req.CaseSensitive then
+                StringComparison.Ordinal
+            else
+                StringComparison.OrdinalIgnoreCase
 
-        while idx >= 0 do
-            result.Add((idx, query.Length))
-            idx <- text.IndexOf(query, idx + query.Length, comparison)
+        seq {
+            let mutable index = text.IndexOf(req.Query, comparison)
 
-        result.ToArray()
+            while index >= 0 do
+                yield index
+                index <- text.IndexOf(req.Query, index + req.Query.Length, comparison)
+        }
 
-let private sourceMatches (regex: Regex option) (req: SearchRequest) (src: JSSource) : SearchMatch[] =
-    let comparison =
-        if req.CaseSensitive then
-            StringComparison.Ordinal
-        else
-            StringComparison.OrdinalIgnoreCase
+// Adds matches to `found` in the order of their position, until there are `req.Limit` of them.
+let private searchSource
+    (regex: Regex option)
+    (req: SearchRequest)
+    (src: JSSource)
+    (found: List<SearchMatch>)
+    (cancellationToken: CancellationToken)
+    : SourceSearchResult =
+    let text = src.Source
 
-    let occurrences = findOccurrences regex req.Query comparison src.Source
+    let findLineEnd (start: int) =
+        match text.IndexOf('\n', start) with
+        | -1 -> text.Length
+        | i -> i
 
-    if Array.isEmpty occurrences then
-        [||]
-    else
-        let text = src.Source
-        let starts = lineStarts text
+    // The line of the last match. Lines are never copied, as minified sources can have huge ones.
+    let mutable line = 1
+    let mutable lineStart = 0
+    let mutable lineEnd = -1
 
-        occurrences
-        |> Array.map (fun (index, _) ->
-            let lineIdx =
-                let pos = Array.BinarySearch(starts, index)
-                if pos >= 0 then pos else (~~~pos) - 1
+    let makeMatch (index: int) =
+        if lineEnd < 0 then
+            lineEnd <- findLineEnd 0
 
-            let lineStart = starts.[lineIdx]
+        while index > lineEnd do
+            line <- line + 1
+            lineStart <- lineEnd + 1
+            lineEnd <- findLineEnd lineStart
 
-            let lineEnd =
-                if lineIdx + 1 < starts.Length then
-                    starts.[lineIdx + 1] - 1
+        let mutable contentEnd = lineEnd
+
+        while contentEnd > lineStart && text.[contentEnd - 1] = '\r' do
+            contentEnd <- contentEnd - 1
+
+        let column = index - lineStart
+        let length = contentEnd - lineStart
+
+        // Long lines are windowed around the match; the column still refers to the full stored line.
+        let excerptStart =
+            max 0 (min (column - maxExcerptLength / 4) (length - maxExcerptLength))
+
+        { Kind = src.Item.Kind
+          Schema = src.Item.Schema
+          Name = src.Item.Name
+          Entity = src.Item.Entity
+          Part =
+            (if src.Item.Kind = "role_rule" then
+                 src.Item.Detail
+             else
+                 None)
+          Line = line
+          Column = column + 1
+          Excerpt = text.Substring(lineStart + excerptStart, min length maxExcerptLength) }
+
+    let startTime = Stopwatch.GetTimestamp()
+    let mutable result = SSRCompleted
+
+    try
+        use occurrences = (findOccurrences regex req text).GetEnumerator()
+
+        while result = SSRCompleted && occurrences.MoveNext() do
+            cancellationToken.ThrowIfCancellationRequested()
+
+            if occurrences.Current >= 0 then
+                if found.Count >= req.Limit then
+                    result <- SSRLimitReached
                 else
-                    text.Length
+                    found.Add(makeMatch occurrences.Current)
 
-            let line = text.Substring(lineStart, lineEnd - lineStart).TrimEnd('\r')
-            let col = index - lineStart
+            // The timeout of the regex itself only bounds a single match.
+            if
+                result = SSRCompleted
+                && Option.isSome regex
+                && Stopwatch.GetElapsedTime startTime > regexTimeout
+            then
+                result <- SSRTimedOut
 
-            // Long lines are windowed around the match; the column still refers to the full stored line.
-            let excerpt =
-                if line.Length <= maxExcerptLength then
-                    line
-                else
-                    let start =
-                        max 0 (min (col - maxExcerptLength / 4) (line.Length - maxExcerptLength))
-
-                    line.Substring(start, maxExcerptLength)
-
-            { Kind = src.Item.Kind
-              Schema = src.Item.Schema
-              Name = src.Item.Name
-              Entity = src.Item.Entity
-              Part =
-                (if src.Item.Kind = "role_rule" then
-                     src.Item.Detail
-                 else
-                     None)
-              Line = lineIdx + 1
-              Column = col + 1
-              Excerpt = excerpt })
+        result
+    with :? RegexMatchTimeoutException ->
+        SSRTimedOut
 
 let private sqlWrapperPrefix = "SELECT * FROM ("
 
@@ -1056,7 +1107,8 @@ type IntrospectionAPI(api: IOzmaDBAPI) =
                 match target with
                 | Error e -> return Error e
                 | Ok target ->
-                    let! index = this.GetIndex()
+                    let index = this.GetIndex()
+                    let! jsSources = getJSSources ctx
 
                     let lookup (dict: Dictionary<'k, MutableHashSet<DependencyItem>>) (key: 'k) =
                         match dict.TryGetValue key with
@@ -1070,7 +1122,7 @@ type IntrospectionAPI(api: IOzmaDBAPI) =
                             let declRef = declaringEntity ctx.Layout entityRef name
                             (lookup index.Fields { Entity = declRef; Name = name }, string name)
 
-                    let items = Seq.append resolved (jsMatches index.JSSources word)
+                    let items = Seq.append resolved (jsMatches jsSources word)
 
                     return
                         Ok
@@ -1078,31 +1130,17 @@ type IntrospectionAPI(api: IOzmaDBAPI) =
                               Items = sortDependencies items }
         }
 
-    member private this.GetIndex() : Task<DependencyIndex> =
-        task {
-            match dependencyIndexes.TryGetValue ctx.Layout with
-            | (true, index) -> return index
-            | (false, _) ->
-                let! jsSources = loadJSSources ctx
-                let index = buildDependencyIndex ctx.Layout ctx.UserViews ctx.Permissions jsSources
-                dependencyIndexes.AddOrUpdate(ctx.Layout, index)
-                return index
-        }
+    member private this.GetIndex() : DependencyIndex =
+        match dependencyIndexes.TryGetValue ctx.Layout with
+        | (true, index) -> index
+        | (false, _) ->
+            let index = buildDependencyIndex ctx.Layout ctx.UserViews ctx.Permissions
+            dependencyIndexes.AddOrUpdate(ctx.Layout, index)
+            index
 
     member this.Search(req: SearchRequest) : Task<SearchResult> =
         task {
-            let! index = this.GetIndex()
-
-            let! metadata =
-                task {
-                    match searchSourcesCache.TryGetValue ctx.Layout with
-                    | (true, sources) -> return sources
-                    | (false, _) ->
-                        let! sources = loadMetadataSources ctx
-                        searchSourcesCache.AddOrUpdate(ctx.Layout, sources)
-                        return sources
-                }
-
+            let! sources = getSearchSources ctx
             let kinds = req.Kinds |> Array.map (fun k -> Map.find k searchKinds) |> Set.ofArray
 
             let regexResult =
@@ -1131,23 +1169,18 @@ type IntrospectionAPI(api: IOzmaDBAPI) =
                       Matches = [||] }
             | Ok regex ->
                 let found = List<SearchMatch>()
-                let mutable timedOut = false
+                let mutable result = SSRCompleted
+                let mutable i = 0
 
-                use enumerator =
-                    (Seq.append index.JSSources metadata
-                     |> Seq.filter (fun s -> Set.contains s.Item.Kind kinds))
-                        .GetEnumerator()
+                while result = SSRCompleted && i < sources.Length do
+                    ctx.CancellationToken.ThrowIfCancellationRequested()
 
-                while not timedOut && enumerator.MoveNext() do
-                    try
-                        found.AddRange(sourceMatches regex req enumerator.Current)
-                    with SearchTimeout ->
-                        timedOut <- true
+                    if Set.contains sources.[i].Item.Kind kinds then
+                        result <- searchSource regex req sources.[i] found ctx.CancellationToken
 
-                let sorted =
-                    found
-                    |> Seq.sortBy (fun m -> (m.Kind, m.Schema, m.Name, m.Part, m.Line, m.Column))
-                    |> Seq.toArray
+                    i <- i + 1
+
+                let timedOut = (result = SSRTimedOut)
 
                 return
                     { Ok = not timedOut
@@ -1160,8 +1193,8 @@ type IntrospectionAPI(api: IOzmaDBAPI) =
                                        (int regexTimeout.TotalMilliseconds) } |]
                         else
                             [||]
-                      Truncated = sorted.Length > req.Limit
-                      Matches = Array.truncate req.Limit sorted }
+                      Truncated = (result = SSRLimitReached)
+                      Matches = found.ToArray() }
         }
 
     // Actions, triggers and modules are all loaded as ES modules, so they are all checked as such.
