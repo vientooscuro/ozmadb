@@ -269,6 +269,28 @@ def test_updating_one_time_field_does_not_refire_another(client):
     assert queue_rows(tasks) == []
 
 
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_conflicts_do_not_repeat_unsafe_requests(client, receiver, method):
+    url, requests = receiver
+    reset_counter(client)
+
+    path = f"/conflict-{method}"
+    count = 4
+    with ThreadPoolExecutor(count) as pool:
+        call = lambda _: run_action(client, "request_and_increment", url=url + path, method=method)
+        codes = [resp.status_code for resp in pool.map(call, range(count))]
+
+    sent = len([r for r in requests if r[1] == path])
+    value = rows(client, f"select value from {SCHEMA}.counter")[0][0]
+    assert value == codes.count(200)
+    if method == "GET":
+        assert codes == [200] * count
+        assert sent > count
+    else:
+        assert 503 in codes
+        assert sent == count
+
+
 def reset_counter(client):
     for (id,) in rows(client, f"select id from {SCHEMA}.counter"):
         transaction(client, {"type": "delete", "entity": {"schema": SCHEMA, "name": "counter"}, "id": id})
@@ -449,28 +471,6 @@ def test_slow_and_foreign_instances(client, receiver):
         foreign.settimeout(0.1)
         with pytest.raises(TimeoutError):
             foreign.accept()
-
-
-@pytest.mark.parametrize("method", ["GET", "POST"])
-def test_conflicts_do_not_repeat_unsafe_requests(client, receiver, method):
-    url, requests = receiver
-    reset_counter(client)
-
-    path = f"/conflict-{method}"
-    count = 4
-    with ThreadPoolExecutor(count) as pool:
-        call = lambda _: run_action(client, "request_and_increment", url=url + path, method=method)
-        codes = [resp.status_code for resp in pool.map(call, range(count))]
-
-    sent = len([r for r in requests if r[1] == path])
-    value = rows(client, f"select value from {SCHEMA}.counter")[0][0]
-    assert value == codes.count(200)
-    if method == "GET":
-        assert codes == [200] * count
-        assert sent > count
-    else:
-        assert 503 in codes
-        assert sent == count
 
 
 def test_superuser_reads_do_not_lift_other_restrictions(client):
