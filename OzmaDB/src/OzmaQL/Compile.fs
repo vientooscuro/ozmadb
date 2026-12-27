@@ -139,6 +139,8 @@ let private columnSQLType: GenericColumnType<'a> -> SQL.SimpleValueType option =
 let private compileSQLColumnType (typ: SQL.SimpleValueType) =
     typ |> SQL.mapValueType (fun x -> x.ToSQLRawString())
 
+let private requestLinesNumberDbType = compileSQLColumnType (SQL.VTScalar SQL.STInt)
+
 // Best-effort type of an already compiled expression. Set operations pad the branches
 // that lack a meta column with NULL, and PostgreSQL types a group of branches that are
 // all NULL for a column as `text` — which then refuses to match the concrete type the
@@ -146,7 +148,7 @@ let private compileSQLColumnType (typ: SQL.SimpleValueType) =
 let rec private tryValueExprType: SQL.ValueExpr -> SQL.SimpleValueType option =
     function
     | SQL.VECast(_, typ) -> SQL.findSimpleValueType typ
-    | SQL.VEValue value -> tryValueType value
+    | SQL.VEValue value -> OzmaDB.SQL.Typecheck.valueSimpleType value
     | SQL.VECase(cases, els) ->
         let fromCases = cases |> Seq.tryPick (fun (_, result) -> tryValueExprType result)
 
@@ -154,35 +156,6 @@ let rec private tryValueExprType: SQL.ValueExpr -> SQL.SimpleValueType option =
         | Some typ -> Some typ
         | None -> Option.bind tryValueExprType els
     | _ -> None
-
-and private tryValueType: SQL.Value -> SQL.SimpleValueType option =
-    function
-    | SQL.VInt _ -> Some(SQL.VTScalar SQL.STInt)
-    | SQL.VBigInt _ -> Some(SQL.VTScalar SQL.STBigInt)
-    | SQL.VDecimal _ -> Some(SQL.VTScalar SQL.STDecimal)
-    | SQL.VString _ -> Some(SQL.VTScalar SQL.STString)
-    | SQL.VBool _ -> Some(SQL.VTScalar SQL.STBool)
-    | SQL.VDateTime _ -> Some(SQL.VTScalar SQL.STDateTime)
-    | SQL.VLocalDateTime _ -> Some(SQL.VTScalar SQL.STLocalDateTime)
-    | SQL.VDate _ -> Some(SQL.VTScalar SQL.STDate)
-    | SQL.VInterval _ -> Some(SQL.VTScalar SQL.STInterval)
-    | SQL.VRegclass _ -> Some(SQL.VTScalar SQL.STRegclass)
-    | SQL.VJson _ -> Some(SQL.VTScalar SQL.STJson)
-    | SQL.VUuid _ -> Some(SQL.VTScalar SQL.STUuid)
-    | SQL.VIntArray _ -> Some(SQL.VTArray SQL.STInt)
-    | SQL.VBigIntArray _ -> Some(SQL.VTArray SQL.STBigInt)
-    | SQL.VDecimalArray _ -> Some(SQL.VTArray SQL.STDecimal)
-    | SQL.VStringArray _ -> Some(SQL.VTArray SQL.STString)
-    | SQL.VBoolArray _ -> Some(SQL.VTArray SQL.STBool)
-    | SQL.VDateTimeArray _ -> Some(SQL.VTArray SQL.STDateTime)
-    | SQL.VLocalDateTimeArray _ -> Some(SQL.VTArray SQL.STLocalDateTime)
-    | SQL.VDateArray _ -> Some(SQL.VTArray SQL.STDate)
-    | SQL.VIntervalArray _ -> Some(SQL.VTArray SQL.STInterval)
-    | SQL.VRegclassArray _ -> Some(SQL.VTArray SQL.STRegclass)
-    | SQL.VJsonArray _ -> Some(SQL.VTArray SQL.STJson)
-    | SQL.VUuidArray _ -> Some(SQL.VTArray SQL.STUuid)
-    | SQL.VNull
-    | SQL.VInvalid -> None
 
 type ColumnType = GenericColumnType<FieldName>
 
@@ -2107,7 +2080,8 @@ type private QueryCompiler
             | FEFunc(name, args) ->
                 if name = requestLinesNumberFunction then
                     if Array.isEmpty args then
-                        SQL.VEPlaceholder requestLinesNumberPlaceholderId
+                        // The placeholder is bound to an untyped `NULL` when the count is deferred.
+                        SQL.VECast(SQL.VEPlaceholder requestLinesNumberPlaceholderId, requestLinesNumberDbType)
                     else
                         raisef QueryCompileException "request_lines_number() expects no arguments"
                 else if name = currentThemeFunction then

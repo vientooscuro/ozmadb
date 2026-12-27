@@ -448,16 +448,6 @@ let private getTotalRowsCountQuery (rowsQuery: SQL.SelectExpr) : string =
     let countQuery = buildCountQuery rowsQuery
     countQuery.ToSQLString()
 
-let private requestLinesRowAttributeName = OzmaQLName "__request_lines_number"
-let private requestLinesRowColumnName = SQL.SQLName "__request_lines_number"
-
-let private getRequestLinesRowsQuery (baseExpr: SQL.SelectExpr) (rowsExpr: SQL.SelectExpr) : string =
-    sprintf
-        "WITH __request_lines_base AS (%s), __request_lines_chunk AS (%s) SELECT __request_lines_meta.total AS %s, __request_lines_chunk.* FROM __request_lines_chunk CROSS JOIN (SELECT count(*)::integer AS total FROM __request_lines_base) __request_lines_meta"
-        (baseExpr.ToSQLString())
-        (rowsExpr.ToSQLString())
-        (string requestLinesRowColumnName)
-
 let private parseAttributesResult
     (columns: ColumnType[])
     (values: (SQL.SQLName * SQL.SimpleValueType * SQL.Value)[])
@@ -785,102 +775,44 @@ let runViewExpr
 
                 processFunc mergedInfo result
 
-            // When the count is deferred, run the plain rows query and evaluate attributes with a
-            // `NULL` count — the client asks for the real number with a separate request.
-            let deferredPlaceholderId =
-                if viewExpr.DeferRequestLinesNumber then
-                    viewExpr.RequestLinesNumberPlaceholderId
-                else
-                    None
+            let countRows () =
+                task {
+                    let baseExpr =
+                        Option.defaultValue viewExpr.Query.Expression viewExpr.RequestLinesNumberBaseExpression
+
+                    // Count and rows go as two separate queries rather than one sharing a CTE.
+                    // Sharing forces PostgreSQL to materialize and sort the whole unlimited set
+                    // for both branches, which discards any index that could satisfy
+                    // `ORDER BY ... LIMIT` on the rows query on its own.
+                    let countQuery = getTotalRowsCountQuery baseExpr
+
+                    match! connection.ExecuteRowValuesQuery (prefix + countQuery) parameters cancellationToken with
+                    | None -> return failwith "Unexpected empty request_lines_number count result"
+                    | Some values ->
+                        match values |> Array.tryHead with
+                        | None -> return failwith "Unexpected empty request_lines_number count row columns"
+                        | Some(_, _, value) -> return SQL.parseSmallIntValue value
+                }
+
+            let! attrsParameters =
+                task {
+                    match viewExpr.RequestLinesNumberPlaceholderId with
+                    | None -> return parameters
+                    // The client asks for the real number with a separate request.
+                    | Some placeholderId when viewExpr.DeferRequestLinesNumber ->
+                        return Map.add placeholderId SQL.VNull parameters
+                    | Some placeholderId ->
+                        let! totalRows = countRows ()
+                        return Map.add placeholderId (SQL.VInt totalRows) parameters
+                }
+
+            let! attrsResult = getAttrsResult attrsParameters
 
             let! ret =
-                match viewExpr.RequestLinesNumberPlaceholderId with
-                | _ when viewExpr.DeferRequestLinesNumber ->
-                    task {
-                        let attrsParameters =
-                            match deferredPlaceholderId with
-                            | None -> parameters
-                            | Some placeholderId -> Map.add placeholderId SQL.VNull parameters
-
-                        let! attrsResult = getAttrsResult attrsParameters
-
-                        return!
-                            connection.ExecuteQuery
-                                (prefix + viewExpr.Query.Expression.ToSQLString())
-                                parameters
-                                cancellationToken
-                            <| fun resultColumns rawRows ->
-                                parseResult
-                                    viewExpr.MainRootEntity
-                                    viewExpr.Domains
-                                    viewExpr.Columns
-                                    resultColumns
-                                    rawRows
-                                <| fun info rows -> mergeResults attrsResult info rows
-                    }
-                | None ->
-                    task {
-                        let! attrsResult = getAttrsResult parameters
-
-                        return!
-                            connection.ExecuteQuery
-                                (prefix + viewExpr.Query.Expression.ToSQLString())
-                                parameters
-                                cancellationToken
-                            <| fun resultColumns rawRows ->
-                                parseResult
-                                    viewExpr.MainRootEntity
-                                    viewExpr.Domains
-                                    viewExpr.Columns
-                                    resultColumns
-                                    rawRows
-                                <| fun info rows -> mergeResults attrsResult info rows
-                    }
-                | Some placeholderId ->
-                    task {
-                        let baseExpr =
-                            Option.defaultValue viewExpr.Query.Expression viewExpr.RequestLinesNumberBaseExpression
-
-                        // Count and rows go as two separate queries rather than one sharing a CTE.
-                        // Sharing forces PostgreSQL to materialize and sort the whole unlimited set
-                        // for both branches, which discards any index that could satisfy
-                        // `ORDER BY ... LIMIT` on the rows query on its own.
-                        let countQuery = getTotalRowsCountQuery baseExpr
-
-                        let! totalRows =
-                            task {
-                                match!
-                                    connection.ExecuteRowValuesQuery (prefix + countQuery) parameters cancellationToken
-                                with
-                                | None -> return failwith "Unexpected empty request_lines_number count result"
-                                | Some values ->
-                                    match values |> Array.tryHead with
-                                    | None -> return failwith "Unexpected empty request_lines_number count row columns"
-                                    | Some(_, _, value) -> return SQL.parseSmallIntValue value
-                            }
-
-                        let! (info, rowsArr) =
-                            connection.ExecuteQuery
-                                (prefix + viewExpr.Query.Expression.ToSQLString())
-                                parameters
-                                cancellationToken
-                            <| fun resultColumns rawRows ->
-                                parseResult
-                                    viewExpr.MainRootEntity
-                                    viewExpr.Domains
-                                    viewExpr.Columns
-                                    resultColumns
-                                    rawRows
-                                <| fun info rows ->
-                                    task {
-                                        let! rowsArr = rows.ToArrayAsync(cancellationToken)
-                                        return (info, rowsArr)
-                                    }
-
-                        let attrsParameters = Map.add placeholderId (SQL.VInt totalRows) parameters
-                        let! attrsResult = getAttrsResult attrsParameters
-                        return! mergeResults attrsResult info (rowsArr.ToAsyncEnumerable())
-                    }
+                connection.ExecuteQuery (prefix + viewExpr.Query.Expression.ToSQLString()) parameters cancellationToken
+                <| fun resultColumns rawRows ->
+                    parseResult viewExpr.MainRootEntity viewExpr.Domains viewExpr.Columns resultColumns rawRows
+                    <| fun info rows -> mergeResults attrsResult info rows
 
             do! unsetPragmas connection viewExpr.Pragmas cancellationToken
             return ret
