@@ -155,6 +155,7 @@ type ContextCacheParams =
     { LoggerFactory: ILoggerFactory
       // Whether to allow automatically marking objects as broken.
       AllowAutoMark: bool
+      MainFieldSearchIndexes: bool
       Preload: HashedPreload
       ConnectionString: string
       EventLogger: EventLogger }
@@ -189,7 +190,15 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
         anonymousViewsCache.Clear()
         anonymousCommandsCache.Clear()
 
-    let currentDatabaseVersion = sprintf "%O %s" assemblyId cacheParams.Preload.Hash
+    // A change of settings which affect the database structure has to run the migration too.
+    let currentDatabaseVersion =
+        let indexesStr =
+            if cacheParams.MainFieldSearchIndexes then
+                " indexes"
+            else
+                ""
+
+        sprintf "%O %s%s" assemblyId cacheParams.Preload.Hash indexesStr
 
     let mutable jsRuntimeParams = noJSRuntimeLimits
 
@@ -751,6 +760,7 @@ for insert into
                                 initialMigratePreload
                                     logger
                                     cacheParams.AllowAutoMark
+                                    cacheParams.MainFieldSearchIndexes
                                     preload
                                     transaction
                                     cancellationToken
@@ -1077,7 +1087,7 @@ for insert into
 
                             // Actually migrate.
                             let (newAssertions, wantedLayoutMeta) =
-                                buildFullLayoutMeta layout (filterUserLayout layout)
+                                buildFullLayoutMeta cacheParams.MainFieldSearchIndexes layout (filterUserLayout layout)
 
                             let! protectedFunctions =
                                 try

@@ -63,6 +63,15 @@ To install OzmaDB, follow these steps:
 
 3. Follow the setup instructions in the `dev/setup.sh` script.
 
+### Text search indexes
+
+Search in a table with a filter like `name ILIKE '%text%'` needs a trigram index to be fast on large tables. There are two ways to get one:
+
+- add an index with the `trgm` operator class to the entities that need it, for example of the type `gin` with the expression `"name" trgm`;
+- set `ozmaDB.mainFieldSearchIndexes` to `true` in the config to index text main fields of all entities. It is `false` by default.
+
+The indexes are built and dropped on the first start after the setting is changed. Building blocks writes to the indexed tables, and each index slows down inserts and updates.
+
 ## Examples
 
 Here are some basic examples to get you started:
