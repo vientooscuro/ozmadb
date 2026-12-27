@@ -1735,7 +1735,7 @@ let schemasToZipFile (schemas: Map<SchemaName, SavedSchemaData>) (stream: Stream
         match dump.UserViewsGeneratorScript with
         | None -> ()
         | Some script ->
-            useEntry userViewsGeneratorEntry <| fun writer -> writer.Write(script)
+            useEntry userViewsGeneratorEntry <| fun writer -> writer.Write(script.Script)
 
             if script.AllowBroken then
                 let genMeta = { AllowBroken = true }: PrettyUserViewsGeneratorScriptMeta
