@@ -186,6 +186,31 @@ def test_request_lines_number_counts_searched_rows(client):
     assert len(res["rows"]) == 1
 
 
+def test_request_lines_number_respects_permissions(client):
+    role_id = insert(client, "public", "roles", schema_id=client.schema_id, name="limited")
+    entity_id = rows(
+        client, f"select id from public.entities where name = 'items' and schema_id = {client.schema_id}"
+    )[0][0]
+    role_entity_id = insert(
+        client, "public", "role_entities", role_id=role_id, entity_id=entity_id, select="kind = 'a'"
+    )
+    for field in ("name", "kind"):
+        insert(
+            client, "public", "role_column_fields", role_entity_id=role_entity_id, column_name=field, select="true"
+        )
+
+    query = f"select name, @total = request_lines_number() from {SCHEMA}.items"
+    body = {
+        "query": query,
+        "args": {},
+        "chunk": {"limit": 1},
+        "pretendRole": {"schema": SCHEMA, "name": "limited"},
+    }
+    res = check(client.post("/views/anonymous/entries", json=body))["result"]
+    assert len(res["rows"]) == 1
+    assert res["attributes"]["total"] == 2
+
+
 def test_request_lines_number_in_subquery(client):
     query = f"select name, @total = single (select request_lines_number()) from {SCHEMA}.items"
     assert result(client, query, {"limit": 1})["attributes"]["total"] == 4
@@ -346,6 +371,14 @@ def test_function_edit_is_applied(client):
     op = {"type": "update", "entity": {"schema": "public", "name": "user_functions"}, "id": id}
     check(transaction(client, {**op, "fields": {"ddl": ddl % 2}}))
     assert call("version") == 2
+
+
+def test_duplicate_object_does_not_block_other_changes(client):
+    ddl = f"create function {SCHEMA}.once() returns int language sql as $$ select %i $$"
+    id = check(transaction(client, function_op(client, "once", ddl % 1)))["results"][0]["id"]
+    op = {"type": "update", "entity": {"schema": "public", "name": "user_functions"}, "id": id}
+    check(transaction(client, {**op, "fields": {"ddl": ddl % 2}}))
+    assert call("once") == 1
 
 
 def test_broken_function_is_rejected(client):

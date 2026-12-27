@@ -154,7 +154,26 @@ let private applyStatements
             ()
     }
 
+// Duplicates were already reported before the migration.
 let applyUserDefinedDDL
+    (transaction: DatabaseTransaction)
+    (ddl: UserDefinedDDL)
+    (cancellationToken: CancellationToken)
+    : Task =
+    applyStatements transaction ddl cancellationToken
+    <| fun statement e ->
+        if not (isDuplicateDdlError e) then
+            raisefWithInner
+                Exception
+                e
+                "Failed to apply user %s %s.%s%s"
+                statement.Kind
+                statement.Schema
+                statement.Name
+                statement.Signature
+
+// Applies what is possible before the migration. The rest may depend on entities it creates.
+let tryApplyUserDefinedDDL
     (logger: ILogger)
     (transaction: DatabaseTransaction)
     (ddl: UserDefinedDDL)
@@ -171,25 +190,6 @@ let applyUserDefinedDDL
                 statement.Signature
             )
         else
-            raisefWithInner
-                Exception
-                e
-                "Failed to apply user %s %s.%s%s"
-                statement.Kind
-                statement.Schema
-                statement.Name
-                statement.Signature
-
-// Skips the statements that fail.
-let tryApplyUserDefinedDDL
-    (logger: ILogger)
-    (transaction: DatabaseTransaction)
-    (ddl: UserDefinedDDL)
-    (cancellationToken: CancellationToken)
-    : Task =
-    applyStatements transaction ddl cancellationToken
-    <| fun statement e ->
-        if not (isDuplicateDdlError e) then
             logger.LogInformation(
                 e,
                 "User {kind} {schema}.{name}{signature} can't be applied before the migration",

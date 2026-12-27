@@ -1110,7 +1110,7 @@ for insert into
 
                             // Re-apply user-defined registry after migration to keep DDL in sync.
                             try
-                                do! applyUserDefinedDDL logger transaction userDefinedDDL cancellationToken
+                                do! applyUserDefinedDDL transaction userDefinedDDL cancellationToken
                             with e ->
                                 raise
                                 <| ContextException(
