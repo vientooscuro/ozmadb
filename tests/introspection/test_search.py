@@ -98,7 +98,19 @@ def test_search_bad_params(api, test_schema):
     assert api.get("/introspection/search").status_code == 400
     assert search(api, "x", kinds="bogus").status_code == 400
     assert search(api, "x", limit="0").status_code == 400
-    assert search(api, "x", regex="maybe").status_code == 400
+    assert search(api, "x", limit="ten").status_code == 400
+    resp = search(api, "x", regex="maybe")
+    assert resp.status_code == 400
+    assert resp.json()["message"] == "Query parameter regex must be true or false"
+
+
+def test_search_flag_spellings(api, test_schema):
+    for value in ("true", "1", "yes", ""):
+        assert len(matches(api, r"zz\w+ = \d", regex=value)) == 1, value
+        assert matches(api, "ZZMARKER", caseSensitive=value) == [], value
+    assert len(api.get("/introspection/search?q=zz%5Cw%2B%20%3D%20%5Cd&regex").json()["matches"]) == 1
+    for value in ("false", "0", "no"):
+        assert matches(api, r"zz\w+ = \d", regex=value) == [], value
 
 
 def test_search_regex_timeout(api, test_schema):
@@ -137,18 +149,6 @@ def test_search_role_rule_part(api, test_schema):
     assert all(m["part"] is None for m in matches(api, "amount", kinds="actions"))
 
 
-def test_search_long_line_excerpt_window(api, test_schema):
-    body = "  // " + "x" * 400 + "zzlong" + "y" * 400
-    insert(
-        api,
-        "public",
-        "actions",
-        {
-            "schema_id": schema_id(api),
-            "name": "long_line",
-            "function": "export default async function handler(args) {\n" + body + "\n  return 1;\n}\n",
-        },
-    )
 def test_search_field_level_role_rules(api, test_schema):
     [[role_entity_id]] = query_rows(api, "select id from public.role_entities where role_id=>name = 'mcp_test_role'")
     field_id = insert(
@@ -226,6 +226,18 @@ def test_search_lines_and_line_endings(api, test_schema):
         delete(api, "public", "modules", module_id)
 
 
+def test_search_long_line_excerpt_window(api, test_schema):
+    body = "  // " + "x" * 400 + "zzlong" + "y" * 400
+    insert(
+        api,
+        "public",
+        "actions",
+        {
+            "schema_id": schema_id(api),
+            "name": "long_line",
+            "function": "export default async function handler(args) {\n" + body + "\n  return 1;\n}\n",
+        },
+    )
     (m,) = matches(api, "zzlong", kinds="actions")
     assert "zzlong" in m["excerpt"] and len(m["excerpt"]) == 240
     assert m["column"] == body.index("zzlong") + 1
