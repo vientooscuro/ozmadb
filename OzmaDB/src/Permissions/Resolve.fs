@@ -273,19 +273,18 @@ type private RoleResolver
         let (deleteUsed, delete) =
             propagateFromParent (fun pent -> Result.defaultValue OFEFalse pent.Delete) true allowedEntity.Delete
 
-        let used =
-            ref (
-                Map.ofList
-                    [ (RKCheck, checkUsed)
-                      (RKSelect, selectUsed)
-                      (RKUpdate, updateUsed)
-                      (RKDelete, deleteUsed) ]
-            )
+        let explicitFields = Map.map mapField allowedEntity.Fields
 
-        let mapField name allowedField =
-            let (field, fieldUsed) = mapField name allowedField
-            used.Value <- Map.unionWith unionUsedDatabases used.Value fieldUsed
-            field
+        let entityUsed =
+            Map.ofList
+                [ (RKCheck, checkUsed)
+                  (RKSelect, selectUsed)
+                  (RKUpdate, updateUsed)
+                  (RKDelete, deleteUsed) ]
+
+        let used =
+            explicitFields
+            |> Map.fold (fun acc _ (_, fieldUsed) -> Map.unionWith unionUsedDatabases acc fieldUsed) entityUsed
 
         let fields =
             if allowedEntity.AllowAllFields then
@@ -301,12 +300,9 @@ type private RoleResolver
                         with e ->
                             raisefWithInner ResolvePermissionsException e "In allowed field %O" name)
                 // Apply explicit overrides (blacklist entries) on top.
-                Map.fold
-                    (fun acc name allowedField -> Map.add name (mapField name allowedField) acc)
-                    allFields
-                    allowedEntity.Fields
+                Map.fold (fun acc name (field, _) -> Map.add name field acc) allFields explicitFields
             else
-                allowedEntity.Fields |> Map.map mapField
+                explicitFields |> Map.map (fun _ (field, _) -> field)
 
         { AllowBroken = allowedEntity.AllowBroken
           Fields = fields
@@ -315,7 +311,7 @@ type private RoleResolver
           Select = select
           Update = update
           Delete = Ok delete
-          UsedDatabases = used.Value }
+          UsedDatabases = used }
 
     let rec checkParentRowAccess (entity: ResolvedEntity) (check: AllowedEntity option -> unit) =
         match entity.Parent with
