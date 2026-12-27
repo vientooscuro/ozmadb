@@ -17,20 +17,38 @@ open OzmaDB.SQL.Query
 open OzmaDB.Outbox.HTTP
 open OzmaDB.Outbox.Queue
 
+[<NoComparison; NoEquality>]
+type OutboxWorkerSettings =
+    { // An `onResponse` action is cancelled after this time.
+      CallbackMaxRunTime: TimeSpan
+      // A running `onResponse` action is cancelled this long after the start of a shutdown.
+      ShutdownGracePeriod: TimeSpan
+      Worker: InstanceWorkerSettings }
+
+// The host waits for 30 seconds. The grace period leaves time to save the outcome after it.
+let defaultOutboxWorkerSettings =
+    { CallbackMaxRunTime = TimeSpan.FromMinutes(10.0)
+      ShutdownGracePeriod = TimeSpan.FromSeconds(20.0)
+      Worker = defaultInstanceWorkerSettings }
+
 type OutboxWorker
     (
         loggerFactory: ILoggerFactory,
         instancesCache: InstancesCacheStore,
         discovery: InstanceDiscovery,
         httpPolicy: OutboundHttpPolicy,
-        settings: InstanceWorkerSettings
+        settings: OutboxWorkerSettings
     ) =
     inherit BackgroundService()
 
     let logger = loggerFactory.CreateLogger<OutboxWorker>()
 
+    // Callbacks run after the message is completed and can't be claimed any more, so the lease covers only the delivery.
     let leaseSeconds = max 1 httpPolicy.MaxTimeoutMs / 1000 + 60
     let maxPersistAttempts = 5
+
+    // Cancelled when the grace period ends. Never disposed, because cached contexts keep the token.
+    let graceCts = new CancellationTokenSource()
 
     // Losing the delivery outcome means sending the request again: retry, and don't stop on shutdown.
     let persistOutcome
@@ -140,7 +158,7 @@ type OutboxWorker
                         connectionString
                         "__outbox_worker"
                         (sprintf "callback %O of outbox message %i" actionRef claimed.Id)
-                        Timeout.InfiniteTimeSpan
+                        settings.CallbackMaxRunTime
                         (fun ctx api ->
                             task {
                                 match! api.Actions.RunAction { Action = actionRef; Args = Some args } with
@@ -155,7 +173,7 @@ type OutboxWorker
 
                                     return Ok()
                             })
-                        CancellationToken.None
+                        graceCts.Token
 
                 match result with
                 | Ok() -> ()
@@ -260,4 +278,9 @@ type OutboxWorker
         if not httpPolicy.Enabled then
             logger.LogWarning("Outbox worker is started while outbound HTTP is disabled")
 
-        runInstanceWorker logger instancesCache discovery settings processNext cancellationToken
+        task {
+            use _ =
+                cancellationToken.Register(fun () -> graceCts.CancelAfter(settings.ShutdownGracePeriod))
+
+            do! runInstanceWorker logger instancesCache discovery settings.Worker processNext cancellationToken
+        }

@@ -185,7 +185,16 @@ let runInstanceJob
                     attempt <- attempt + 1
             with e ->
                 logger.LogError(e, "Failed to run {job}", jobName)
-                result <- Some(Error(fullUserMessage e))
+
+                let reason =
+                    if cancellationToken.IsCancellationRequested then
+                        "Cancelled because of shutdown: "
+                    elif jobCts.IsCancellationRequested then
+                        sprintf "Cancelled after %O: " maxRunTime
+                    else
+                        ""
+
+                result <- Some(Error(reason + fullUserMessage e))
 
         return Option.get result
     }

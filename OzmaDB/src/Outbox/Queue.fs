@@ -198,7 +198,7 @@ let recordCallbackOutcome
 UPDATE %s
 SET callback_completed_at = transaction_timestamp(),
     callback_error = %s
-WHERE id = %s
+WHERE id = %s AND callback_completed_at IS NULL
 """
                 outboxTableName
                 errorSql

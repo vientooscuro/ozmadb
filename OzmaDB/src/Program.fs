@@ -521,7 +521,13 @@ let private setupOutboxWorker (webAppBuilder: WebApplicationBuilder) =
     let services = webAppBuilder.Services
 
     let policy = getOutboundHttpPolicy ozmadbSection
-    let settings = getInstanceWorkerSettings outboxWorkerSection
+
+    let settings =
+        { CallbackMaxRunTime =
+            outboxWorkerSection.GetValue("CallbackMaxRunTime", defaultOutboxWorkerSettings.CallbackMaxRunTime)
+          ShutdownGracePeriod =
+            outboxWorkerSection.GetValue("ShutdownGracePeriod", defaultOutboxWorkerSettings.ShutdownGracePeriod)
+          Worker = getInstanceWorkerSettings outboxWorkerSection }
 
     ignore
     <| services.AddHostedService(fun sp ->
