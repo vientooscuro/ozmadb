@@ -5,6 +5,7 @@ open System.Linq
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.EntityFrameworkCore
+open Microsoft.Extensions.Logging
 open Npgsql
 
 open OzmaDB.OzmaUtils
@@ -94,6 +95,66 @@ let private loadUserFunctions (transaction: DatabaseTransaction) (cancellationTo
             return [||]
     }
 
+// Input argument types only, the way `to_regprocedure` wants them: no names, modes or defaults.
+let private signaturePattern =
+    let ident = """([a-z_\u0080-\uffff][a-z0-9_$\u0080-\uffff]*|"([^"]|"")+")"""
+    let interval = "(year|month|day|hour|minute|second)"
+
+    let name =
+        String.concat
+            "|"
+            [ @"double\s+precision"
+              @"national\s+(character|char)(\s+varying)?"
+              @"(character|char|nchar|bit)\s+varying"
+              @"(time|timestamp)(\s*\(\s*\d+\s*\))?\s+with(out)?\s+time\s+zone"
+              $@"interval\s+{interval}(\s+to\s+{interval})?"
+              $@"{ident}(\s*\.\s*{ident})*" ]
+
+    let typ = $@"({name})(\s*\(\s*\d+(\s*,\s*-?\d+)?\s*\))?(\s*\[\s*\d*\s*\])*"
+
+    $@"(?i)^\s*\(\s*({typ}(\s*,\s*{typ})*)?\s*\)\s*$"
+
+let private signatureParams = Map.singleton 0 (SQL.VString signaturePattern)
+
+// The signature was free-form text for a long time, so a function is also present when the
+// registered DDL has created it under another signature.
+let private missingFunctionsQuery =
+    """with registered as materialized (
+           select f.id, f.priority, f.ddl, f.signature, f.name, s.name as schema,
+               f.signature ~ @0 as checkable,
+               case when f.signature ~ @0
+                   then pg_catalog.to_regprocedure(pg_catalog.format('%I.%I%s', s.name, f.name, f.signature))
+               end as proc
+           from public.user_functions f
+           join public.schemas s on s.id = f.schema_id
+           where f.enabled),
+       same_name as (
+           select f.id, p.oid, p.prosrc
+           from registered f
+           join pg_catalog.pg_namespace n on n.nspname = f.schema
+           join pg_catalog.pg_proc p on p.pronamespace = n.oid and p.proname = f.name)
+       select f.schema, f.name, f.signature, f.ddl, exists (select 1 from same_name p where p.id = f.id)
+       from registered f
+       where f.checkable and f.proc is null and not exists (
+           select 1 from same_name p
+           where p.id = f.id
+             and not exists (select 1 from registered other where other.proc = p.oid)
+             and (p.prosrc in ('', 'aggregate_dummy')
+                  or strpos(f.ddl, p.prosrc) > 0
+                  or strpos(f.ddl, replace(p.prosrc, '''', '''''')) > 0))
+       order by f.priority, f.schema, f.name, f.signature"""
+
+[<Struct>]
+type private MissingFunction =
+    { Schema: string
+      Name: string
+      Signature: string
+      Ddl: string
+      HasSameName: bool }
+
+    override this.ToString() =
+        sprintf "%s.%s%s" this.Schema this.Name this.Signature
+
 let private missingUserFunctions (transaction: DatabaseTransaction) (cancellationToken: CancellationToken) =
     task {
         let! exists = registryTablesExist transaction cancellationToken
@@ -101,52 +162,136 @@ let private missingUserFunctions (transaction: DatabaseTransaction) (cancellatio
         if not exists then
             return [||]
         else
-            let sql =
-                """select s.name, f.name, f.signature, f.ddl
-                   from public.user_functions f
-                   join public.schemas s on s.id = f.schema_id
-                   where f.enabled and not exists (
-                       select 1 from pg_catalog.pg_proc p
-                       where p.oid = pg_catalog.to_regprocedure(pg_catalog.format('%I.%I%s', s.name, f.name, f.signature))
-                         and p.prokind = 'f')
-                   order by f.priority, s.name, f.name, f.signature"""
-
             let decode =
                 function
-                | [| SQL.VString schema; SQL.VString name; SQL.VString signature; SQL.VString ddl |] ->
-                    struct (schema, name, signature, ddl)
+                | [| SQL.VString schema; SQL.VString name; SQL.VString signature; SQL.VString ddl; SQL.VBool hasSameName |] ->
+                    { Schema = schema
+                      Name = name
+                      Signature = signature
+                      Ddl = ddl
+                      HasSameName = hasSameName }
                 | _ -> failwith "Invalid function registry row"
 
             return!
-                transaction.Connection.Query.ExecuteQuery sql Map.empty cancellationToken
+                transaction.Connection.Query.ExecuteQuery missingFunctionsQuery signatureParams cancellationToken
                 <| fun _ rows -> task { return! rows.Select(decode).ToArrayAsync(cancellationToken) }
     }
 
-let hasMissingUserFunctions transaction cancellationToken =
+// Any SQL error marks the whole transaction as aborted; rollback to the savepoint restores it.
+let private withSavepoint
+    (transaction: DatabaseTransaction)
+    (name: string)
+    (cancellationToken: CancellationToken)
+    (f: unit -> Task<'a>)
+    : Task<'a> =
     task {
-        let! missing = missingUserFunctions transaction cancellationToken
+        let execute sql =
+            transaction.Connection.Query.ExecuteNonQuery sql Map.empty cancellationToken
+
+        let! _ = execute $"savepoint {name}"
+
+        try
+            let! ret = f ()
+            let! _ = execute $"release savepoint {name}"
+            return ret
+        with e ->
+            let! _ = execute $"rollback to savepoint {name}"
+            let! _ = execute $"release savepoint {name}"
+            return reraise' e
+    }
+
+// Before PostgreSQL 16 `to_regprocedure` raises on type names it can't parse, like reserved words.
+let private tryMissingUserFunctions (logger: ILogger) transaction cancellationToken =
+    task {
+        try
+            return!
+                withSavepoint transaction "__udfddl_check" cancellationToken (fun () ->
+                    missingUserFunctions transaction cancellationToken)
+        with :? QueryExecutionException as e ->
+            logger.LogWarning(e, "Failed to check registered functions, fix signatures in public.user_functions")
+            return [||]
+    }
+
+let hasMissingUserFunctions logger transaction cancellationToken =
+    task {
+        let! missing = tryMissingUserFunctions logger transaction cancellationToken
         return not (Array.isEmpty missing)
     }
 
-// The caller holds the migration lock. Let any error abort the entire startup transaction.
-let restoreMissingUserFunctions (transaction: DatabaseTransaction) cancellationToken =
+// Includes disabled functions.
+let invalidFunctionSignatures (transaction: DatabaseTransaction) (cancellationToken: CancellationToken) =
+    task {
+        let! exists = registryTablesExist transaction cancellationToken
+
+        if not exists then
+            return Set.empty
+        else
+            let sql =
+                """select s.name, f.name, f.signature
+                   from public.user_functions f
+                   join public.schemas s on s.id = f.schema_id
+                   where f.signature !~ @0"""
+
+            let decode =
+                function
+                | [| SQL.VString schema; SQL.VString name; SQL.VString signature |] -> struct (schema, name, signature)
+                | _ -> failwith "Invalid function registry row"
+
+            let! rows =
+                transaction.Connection.Query.ExecuteQuery sql signatureParams cancellationToken
+                <| fun _ rows -> task { return! rows.Select(decode).ToArrayAsync(cancellationToken) }
+
+            return Set.ofArray rows
+    }
+
+// Such a function would stop the next startup.
+let checkFunctionsCreated (transaction: DatabaseTransaction) (cancellationToken: CancellationToken) : Task =
     task {
         let! missing = missingUserFunctions transaction cancellationToken
 
-        for struct (schema, name, signature, ddl) in missing do
+        for func in missing do
+            if not func.HasSameName then
+                failwithf "DDL of registered function %O doesn't create it" func
+    }
+
+// The caller holds the migration lock. Let any error abort the entire startup transaction.
+let restoreMissingUserFunctions (logger: ILogger) (transaction: DatabaseTransaction) cancellationToken =
+    task {
+        let! invalid = invalidFunctionSignatures transaction cancellationToken
+
+        for struct (schema, name, signature) in invalid do
+            logger.LogWarning(
+                "Can't check that registered function {schema}.{name} exists because of its signature {signature}",
+                schema,
+                name,
+                signature
+            )
+
+        let! missing = tryMissingUserFunctions logger transaction cancellationToken
+
+        for func in missing do
             try
-                let! _ = transaction.Connection.Query.ExecuteNonQuery ddl Map.empty cancellationToken
+                let! _ =
+                    withSavepoint transaction "__udfddl_restore" cancellationToken (fun () ->
+                        transaction.Connection.Query.ExecuteNonQuery func.Ddl Map.empty cancellationToken)
+
                 ()
             with e ->
-                raisefWithInner Exception e "Failed to restore registered function %s.%s%s" schema name signature
+                if not (isDuplicateDdlError e) then
+                    raisefWithInner Exception e "Failed to restore registered function %O" func
 
-        if not (Array.isEmpty missing) then
-            let! remaining = missingUserFunctions transaction cancellationToken
+        if Array.isEmpty missing then
+            return 0
+        else
+            let! remaining = tryMissingUserFunctions logger transaction cancellationToken
 
-            for struct (schema, name, signature, _) in remaining do
-                failwithf "Registered function %s.%s%s is still missing after recovery" schema name signature
+            for func in remaining do
+                if func.HasSameName then
+                    logger.LogWarning("Signature of registered function {function} doesn't match its DDL", string func)
+                else
+                    failwithf "Registered function %O is still missing after recovery" func
 
-        return missing.Length
+            return missing.Length - remaining.Length
     }
 
 let getProtectedUserFunctions
@@ -182,30 +327,16 @@ let applyUserDefinedDDL (transaction: DatabaseTransaction) (cancellationToken: C
         let! userFunctions = loadUserFunctions transaction cancellationToken
 
         let execWithSavepoint (savepointName: string) (ddl: string) =
-            task {
-                let savepointSql = sprintf "savepoint %s" savepointName
-                let rollbackSql = sprintf "rollback to savepoint %s" savepointName
-                let releaseSql = sprintf "release savepoint %s" savepointName
-
-                let! _ = transaction.Connection.Query.ExecuteNonQuery savepointSql Map.empty cancellationToken
-
-                try
-                    let! _ = transaction.Connection.Query.ExecuteNonQuery ddl Map.empty cancellationToken
-                    let! _ = transaction.Connection.Query.ExecuteNonQuery releaseSql Map.empty cancellationToken
-                    ()
-                with e ->
-                    // Any SQL error marks the whole tx aborted; rollback to savepoint restores it.
-                    let! _ = transaction.Connection.Query.ExecuteNonQuery rollbackSql Map.empty cancellationToken
-                    let! _ = transaction.Connection.Query.ExecuteNonQuery releaseSql Map.empty cancellationToken
-                    return raise e
-            }
+            withSavepoint transaction savepointName cancellationToken (fun () ->
+                transaction.Connection.Query.ExecuteNonQuery ddl Map.empty cancellationToken)
 
         for i, entry in Seq.indexed userTypes do
             let struct (schemaName, typeName, _, ddl) = entry
             let savepointName = sprintf "__udfddl_type_%d" i
 
             try
-                do! execWithSavepoint savepointName ddl
+                let! _ = execWithSavepoint savepointName ddl
+                ()
             with e ->
                 if isDuplicateDdlError e then
                     ()
@@ -217,7 +348,8 @@ let applyUserDefinedDDL (transaction: DatabaseTransaction) (cancellationToken: C
             let savepointName = sprintf "__udfddl_func_%d" i
 
             try
-                do! execWithSavepoint savepointName ddl
+                let! _ = execWithSavepoint savepointName ddl
+                ()
             with e ->
                 if isDuplicateDdlError e then
                     ()

@@ -1136,6 +1136,29 @@ for insert into
             do! connection.OpenAsync cancellationToken
             return connection
         }
+
+    // Signatures committed before this check existed stay valid, only new ones are rejected.
+    let checkFunctionSignatures (transaction: DatabaseTransaction) (cancellationToken: CancellationToken) : Task =
+        task {
+            let! invalid = invalidFunctionSignatures transaction cancellationToken
+
+            if not (Set.isEmpty invalid) then
+                use! connection = openConnection cancellationToken
+                let! committed = DatabaseTransaction.Begin(connection)
+                use _ = committed
+                let! known = invalidFunctionSignatures committed cancellationToken
+
+                for struct (schema, name, signature) in Set.difference invalid known do
+                    let msg =
+                        sprintf
+                            "Invalid signature of registered function %s.%s: %s. Only list types of input arguments, like (int, text)"
+                            schema
+                            name
+                            signature
+
+                    raise <| ContextException(GEMigration msg)
+        }
+
     // Used to detect simultaneous migrations.
     let cachedStateLock = new SemaphoreSlim 1
 
@@ -1187,7 +1210,7 @@ for insert into
                             // A warm start skips migrations unless the registry needs repair under the migration lock.
                             let! needsMigration =
                                 if databaseVersion = Some currentDatabaseVersion then
-                                    hasMissingUserFunctions transaction cancellationToken
+                                    hasMissingUserFunctions logger transaction cancellationToken
                                 else
                                     Task.FromResult true
 
@@ -1353,6 +1376,8 @@ for insert into
                         if markBroken then
                             do! checkBrokenLayout logger true preload transaction layout cancellationToken
 
+                        do! checkFunctionSignatures transaction cancellationToken
+
                         // Apply user-defined DDL prelude before migration so dependent schema operations can succeed.
                         if executeDDL then
                             try
@@ -1405,6 +1430,11 @@ for insert into
                                     ),
                                     e
                                 )
+
+                            try
+                                do! checkFunctionsCreated transaction cancellationToken
+                            with e ->
+                                raise <| ContextException(GEMigration(fullUserMessage e), e)
 
                         // Store actual user metadata after migration and user-defined DDL execution.
                         let! wantedUserMeta = buildUserDatabaseMeta transaction preload cancellationToken
