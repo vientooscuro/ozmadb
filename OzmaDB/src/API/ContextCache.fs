@@ -220,8 +220,7 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
 
         if not <| obj.ReferenceEquals(entry.Layout, layout) then
             // Should not happen, but never serve a view restricted against a different layout.
-            let appliedDb = applyPermissions layout role compiled.UsedDatabase
-            applyRoleViewExpr layout appliedDb compiled
+            restrictViewToRole layout role compiled
         else
             match entry.Views.TryGetValue roleRef with
             | (true, applied) ->
@@ -231,8 +230,7 @@ type ContextCacheStore(cacheParams: ContextCacheParams) =
                 OzmaDB.Metrics.roleViewCacheMiss ()
                 // Deliberately not memoizing failures: applying permissions raises when access is
                 // denied, and that check has to run again on the next request.
-                let appliedDb = applyPermissions layout role compiled.UsedDatabase
-                let applied = applyRoleViewExpr layout appliedDb compiled
+                let applied = restrictViewToRole layout role compiled
                 entry.Views.[roleRef] <- applied
                 applied
 

@@ -8,6 +8,7 @@ open OzmaDB.SQL.Rename
 open OzmaDB.OzmaQL.Compile
 open OzmaDB.OzmaQL.Arguments
 open OzmaDB.Layout.Types
+open OzmaDB.Permissions.Types
 open OzmaDB.Permissions.Apply
 open OzmaDB.Permissions.Resolve
 open OzmaDB.Permissions.Compile
@@ -395,3 +396,7 @@ let applyRoleViewExpr
     { view with
         SingleRowQuery = singleRowQuery
         Query = newQuery }
+
+let restrictViewToRole (layout: Layout) (role: ResolvedRole) (view: CompiledViewExpr) : CompiledViewExpr =
+    let appliedDb = applyPermissions layout role view.UsedDatabase
+    applyRoleViewExpr layout appliedDb view

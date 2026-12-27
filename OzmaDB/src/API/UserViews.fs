@@ -46,14 +46,6 @@ let private userViewComments
 
     String.concat "" [ sourceStr; roleStr ]
 
-// Same semantics as `getReadRole`, but keeps the role reference around so that the restricted
-// view can be memoized per role.
-let private getReadRoleWithRef =
-    function
-    | RTRoot -> None
-    | RTRole role when role.CanRead -> None
-    | RTRole role -> role.Role |> Option.map (fun r -> (role.Ref, r))
-
 // Restricting a view to a role rewrites the whole query AST, so go through the context cache
 // whenever we have a role reference to key it on.
 let private applyReadRole (ctx: IContext) (roleType: RoleType) (compiled: CompiledViewExpr) =
@@ -62,9 +54,7 @@ let private applyReadRole (ctx: IContext) (roleType: RoleType) (compiled: Compil
         match getReadRoleWithRef roleType with
         | None -> compiled
         | Some(Some roleRef, role) -> ctx.GetRoleView compiled roleRef role
-        | Some(None, role) ->
-            let appliedDb = applyPermissions ctx.Layout role compiled.UsedDatabase
-            applyRoleViewExpr ctx.Layout appliedDb compiled
+        | Some(None, role) -> restrictViewToRole ctx.Layout role compiled
 
 let private removeColumnAttributes (col: UserViewColumn) =
     { col with

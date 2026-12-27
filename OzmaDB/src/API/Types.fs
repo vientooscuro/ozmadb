@@ -1021,11 +1021,13 @@ type EmptyRequest =
 
 let emptyRequest = EmptyRequest()
 
-let getReadRole =
+let getReadRoleWithRef =
     function
     | RTRoot -> None
     | RTRole role when role.CanRead -> None
-    | RTRole role -> role.Role
+    | RTRole role -> role.Role |> Option.map (fun resolved -> (role.Ref, resolved))
+
+let getReadRole = getReadRoleWithRef >> Option.map snd
 
 let getWriteRole =
     function
