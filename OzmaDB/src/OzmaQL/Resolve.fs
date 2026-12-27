@@ -1400,7 +1400,7 @@ let replacePathInField
     { Ref =
         { Ref = sourceRef.Ref.Ref
           Path = newPath
-          AsRoot = ref.Ref.AsRoot }
+          AsRoot = sourceRef.Ref.AsRoot }
       Extra = newExtra }
 
 let replacePathInExpr (layout: ILayoutBits) (sourceRef: LinkedBoundFieldRef) (replaceLastPrefixArrow: bool) =
