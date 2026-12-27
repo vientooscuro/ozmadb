@@ -589,8 +589,6 @@ type OzmaJSEngine(runtime: JSRuntime, env: JSEnvironment, settings: JSHostSettin
             with _ ->
                 None
 
-    member private this.GetCurrentSchemaId() : int option = None
-
     member private this.Deserialize(v: obj) : 'a =
         let ret =
             try
@@ -885,16 +883,13 @@ type OzmaJSEngine(runtime: JSRuntime, env: JSEnvironment, settings: JSHostSettin
 
                 let createdAt = SystemClock.Instance.GetCurrentInstant()
 
-                let schemaId = this.GetCurrentSchemaId()
                 let handle = this.GetHandle()
                 let tx = handle.API.Request.Context.Transaction
                 let headersJson = JsonConvert.SerializeObject(headers, Formatting.None)
                 let bodyObj = body |> Option.toObj
                 let timeoutMsObj = timeoutMs |> Nullable
-                let schemaIdObj = schemaId |> Option.toNullable
 
                 let outbox = OutboxMessage()
-                outbox.SchemaId <- schemaIdObj
                 outbox.Method <- method
                 outbox.Url <- req.Url
                 outbox.Headers <- headersJson

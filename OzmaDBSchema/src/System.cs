@@ -364,7 +364,6 @@ namespace OzmaDBSchema.System
         public List<Module>? Modules { get; set; }
         public List<Action>? Actions { get; set; }
         public List<ActionSchedule>? ActionSchedules { get; set; }
-        public List<OutboxMessage>? OutboxMessages { get; set; }
         public List<Trigger>? Triggers { get; set; }
         public UserViewGenerator? UserViewGenerator { get; set; }
         public List<UserView>? UserViews { get; set; }
@@ -1121,10 +1120,6 @@ namespace OzmaDBSchema.System
     public class OutboxMessage
     {
         public int Id { get; set; }
-
-        [ColumnField("reference(public.schemas) on delete set null")]
-        public int? SchemaId { get; set; }
-        public Schema? Schema { get; set; }
 
         [ColumnField("string", IsImmutable = true, Default = "'POST'")]
         [Required]
