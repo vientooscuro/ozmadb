@@ -4,10 +4,26 @@
     "authAuthority": "https://127.0.0.1:1/unused",
     "allowAutoMark": true,
     "instancesSource": "static",
+    "homeRegion": "home",
     "instances": {
       "broken": {
         "host": "127.0.0.1",
         "port": 1,
+        "username": "nobody",
+        "password": "nobody",
+        "database": "nobody"
+      },
+      "slow": {
+        "host": "127.0.0.1",
+        "port": 55441,
+        "username": "nobody",
+        "password": "nobody",
+        "database": "nobody"
+      },
+      "foreign": {
+        "region": "foreign",
+        "host": "127.0.0.1",
+        "port": 55442,
         "username": "nobody",
         "password": "nobody",
         "database": "nobody"
