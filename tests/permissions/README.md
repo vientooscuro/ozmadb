@@ -9,3 +9,18 @@ uv run --with pytest --with httpx --with "psycopg[binary]" pytest tests/permissi
 ```
 
 Use a disposable database: the tests create and drop the schemas `perm_test` and `perm_test_generated`, and make the server rebuild its state from scratch.
+
+## Previewing access changes
+
+Before applying schema operations, send the same operations as root to
+`POST /introspection/dry_run` in plan or full mode. For a resolved migration,
+`permissionChanges.changes` lists each role, entity, optional field and its
+`before` and `after` operation names. The report uses the entity API's
+metadata permissions, including inherited roles and automatically granted
+columns. An empty array indicates no operations. If `truncated` is true the
+first 1,000 changes are shown. Review smaller batches before approving changes.
+No report is returned when there is no migration or resolution fails.
+
+This is a capability summary. Conditional access counts as possible access.
+Changes to a row predicate that keep the same operation available, view denials,
+and privileged action or trigger grants need separate review.

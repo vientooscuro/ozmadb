@@ -74,8 +74,8 @@ def test_privileged_grants(api):
         procedure=add_secret,
     )
     granted = api.role("granted_parent")
-    api.insert("role_allowed_actions", role_id=granted, action_id=action)
-    api.insert("role_allowed_triggers", role_id=granted, trigger_id=trigger)
+    action_grant = api.insert("role_allowed_actions", role_id=granted, action_id=action)
+    trigger_grant = api.insert("role_allowed_triggers", role_id=granted, trigger_id=trigger)
     for name in ["granted", "not_granted"]:
         role = api.role(name)
         api.insert(
@@ -94,6 +94,14 @@ def test_privileged_grants(api):
     check(api.insert_as("granted", "x_public", {"title": "one"}))
     assert api.rows(f"select name from {SCHEMA}.y_secret") == [["one"]]
     assert "ccess denied" in api.insert_as("granted", "y_secret", {"name": "two"}).text
+
+    # Both inherited grants must disappear on the next request.
+    api.transaction(
+        api.delete_op("role_allowed_actions", action_grant),
+        api.delete_op("role_allowed_triggers", trigger_grant),
+    )
+    assert "ccess denied" in api.insert_as("granted", "x_public", {"title": "two"}).text
+    assert api.rows(f"select name from {SCHEMA}.y_secret") == [["one"]]
 
 
 def test_changes_are_restricted_through_references(api):

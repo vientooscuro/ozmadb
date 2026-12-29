@@ -1073,11 +1073,23 @@ type DryRunMode =
     // Also apply DDL and run user views, like a real migration, but never commit.
     | DRFull
 
+type PermissionChange =
+    { Role: ResolvedRoleRef
+      Entity: ResolvedEntityRef
+      Field: FieldName option
+      Before: string[]
+      After: string[] }
+
+type PermissionChanges =
+    { Changes: PermissionChange[]
+      Truncated: bool }
+
 type MigrationValidation =
     { Ok: bool
       Errors: ValidateErrorItem list
       Ddl: string list
-      BrokenObjects: string list }
+      BrokenObjects: string list
+      PermissionChanges: PermissionChanges option }
 
 type ValidateColumn =
     { Name: string

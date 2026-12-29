@@ -8,6 +8,8 @@ open System.Threading.Tasks
 open Giraffe
 open Microsoft.AspNetCore.Http
 open Giraffe.EndpointRouting
+open Microsoft.Extensions.Logging
+open System.Diagnostics
 open Microsoft.Extensions.Configuration
 open Microsoft.Extensions.DependencyInjection
 open Newtonsoft.Json.Linq
@@ -90,7 +92,9 @@ type DryRunResponse =
       Errors: ValidateErrorItem[]
       Results: TransactionOpResponse[]
       Ddl: string[]
-      BrokenObjects: string[] }
+      BrokenObjects: string[]
+      [<DataMember(EmitDefaultValue = false)>]
+      PermissionChanges: PermissionChanges option }
 
 // TODO: make it private after we fix JSON serialization for the private F# types.
 [<NoEquality; NoComparison>]
@@ -197,17 +201,39 @@ let private maxCodeCheckSourceSize = 1024 * 1024
 
 // The only way to run jobs in this module: all of `/introspection` is root-only.
 type private RootJobs(utils: HttpJobUtils) =
-    let requireRoot (f: IOzmaDBAPI -> Task<HttpJobResponse>) (api: IOzmaDBAPI) : Task<HttpJobResponse> =
-        match api.Request.User.Effective.Type with
-        | RTRoot -> f api
-        | RTRole _ -> Task.FromResult(jobError IEAccessDenied)
+    let requireRoot (operation: string) (f: IOzmaDBAPI -> Task<HttpJobResponse>) (api: IOzmaDBAPI) =
+        task {
+            let started = Stopwatch.GetTimestamp()
+            let mutable status = 500
+            let database = api.Request.Context.Transaction.Connection.Query.Connection.Database
 
-    member this.Read(f: IOzmaDBAPI -> Task<HttpJobResponse>) : HttpHandler = utils.PerformReadJob(requireRoot f)
+            try
+                let! (header, writer) =
+                    match api.Request.User.Effective.Type with
+                    | RTRoot -> f api
+                    | RTRole _ -> Task.FromResult(jobError IEAccessDenied)
 
-    member this.Write(f: IOzmaDBAPI -> Task<HttpJobResponse>) : HttpHandler = utils.PerformWriteJob(requireRoot f)
+                status <- header.ResponseCode
+                return (header, writer)
+            finally
+                api.Request.Logger.LogInformation(
+                    "Introspection {operation} actor={actor} database={database} status={status} elapsedMs={elapsedMs}",
+                    operation,
+                    api.Request.User.Saved.Name,
+                    database,
+                    status,
+                    Stopwatch.GetElapsedTime(started).TotalMilliseconds
+                )
+        }
 
-    member this.ReadJson(f: IIntrospectionAPI -> Task<'a>) : HttpHandler =
-        this.Read(fun api ->
+    member this.Read operation (f: IOzmaDBAPI -> Task<HttpJobResponse>) : HttpHandler =
+        utils.PerformReadJob(requireRoot operation f)
+
+    member this.Write operation (f: IOzmaDBAPI -> Task<HttpJobResponse>) : HttpHandler =
+        utils.PerformWriteJob(requireRoot operation f)
+
+    member this.ReadJson operation (f: IIntrospectionAPI -> Task<'a>) : HttpHandler =
+        this.Read operation (fun api ->
             task {
                 let! ret = f api.Introspection
                 return jobJson ret
@@ -220,16 +246,18 @@ let introspectionApi (serviceProvider: IServiceProvider) : Endpoint list =
         readIntrospectionSettings (serviceProvider.GetRequiredService<IConfiguration>())
 
     let getCapabilities =
-        rootJobs.ReadJson(fun _ -> Task.FromResult(capabilities settings))
+        rootJobs.ReadJson "capabilities" (fun _ -> Task.FromResult(capabilities settings))
 
     let validateQuery =
         safeBindJson
-        <| fun (req: ValidateQueryRequest) -> rootJobs.ReadJson(fun introspection -> introspection.ValidateQuery req)
+        <| fun (req: ValidateQueryRequest) ->
+            rootJobs.ReadJson "validate" (fun introspection -> introspection.ValidateQuery req)
 
-    let getSchemas = rootJobs.ReadJson(fun introspection -> introspection.GetSchemas())
+    let getSchemas =
+        rootJobs.ReadJson "schema" (fun introspection -> introspection.GetSchemas())
 
     let getEntity (schema: string, name: string) : HttpHandler =
-        rootJobs.Read
+        rootJobs.Read "entity"
         <| fun api ->
             task {
                 let ref =
@@ -251,7 +279,7 @@ let introspectionApi (serviceProvider: IServiceProvider) : Endpoint list =
             let field = ctx.TryGetQueryStringValue "field" |> Option.map OzmaQLName
 
             let handler =
-                rootJobs.Read
+                rootJobs.Read "dependencies"
                 <| fun api ->
                     task {
                         match! api.Introspection.GetDependencies ref field with
@@ -313,7 +341,7 @@ let introspectionApi (serviceProvider: IServiceProvider) : Endpoint list =
                   Kinds = kinds
                   Limit = limit }
 
-            rootJobs.ReadJson (fun introspection -> introspection.Search req) next ctx
+            rootJobs.ReadJson "search" (fun introspection -> introspection.Search req) next ctx
         | Error e, _, _, _, _
         | _, Error e, _, _, _
         | _, _, Error e, _, _
@@ -330,7 +358,7 @@ let introspectionApi (serviceProvider: IServiceProvider) : Endpoint list =
             else if Encoding.UTF8.GetByteCount req.Source > maxCodeCheckSourceSize then
                 requestError (RIRequest(sprintf "Field source must not exceed %i bytes" maxCodeCheckSourceSize))
             else
-                rootJobs.ReadJson(fun introspection -> introspection.CheckCode req)
+                rootJobs.ReadJson "codeCheck" (fun introspection -> introspection.CheckCode req)
 
     let dryRun =
         safeBindJson
@@ -345,9 +373,9 @@ let introspectionApi (serviceProvider: IServiceProvider) : Endpoint list =
             match mode with
             | None -> requestError (RIRequest "Field mode must be one of: plan, full")
             | Some DRFull when not settings.AllowFullDryRun ->
-                rootJobs.Write(fun _ -> Task.FromResult(jobError IEFullDryRunDisabled))
+                rootJobs.Write "dryRun" (fun _ -> Task.FromResult(jobError IEFullDryRunDisabled))
             | Some mode ->
-                rootJobs.Write
+                rootJobs.Write "dryRun"
                 <| fun api ->
                     let transaction =
                         { Operations = req.Operations
@@ -368,13 +396,14 @@ let introspectionApi (serviceProvider: IServiceProvider) : Endpoint list =
                                       Errors = List.toArray validation.Errors
                                       Results = ret.Results
                                       Ddl = List.toArray validation.Ddl
-                                      BrokenObjects = List.toArray validation.BrokenObjects }
+                                      BrokenObjects = List.toArray validation.BrokenObjects
+                                      PermissionChanges = validation.PermissionChanges }
                         }
 
     let runSql =
         safeBindJson
         <| fun (req: SqlHTTPRequest) ->
-            rootJobs.Read
+            rootJobs.Read "sql"
             <| fun api ->
                 if not settings.AllowRawSql then
                     Task.FromResult(jobError IERawSqlDisabled)
@@ -390,7 +419,7 @@ let introspectionApi (serviceProvider: IServiceProvider) : Endpoint list =
                         }
 
     let pgReport (name: string) : HttpHandler =
-        rootJobs.Read
+        rootJobs.Read "pgReport"
         <| fun api ->
             task {
                 match! api.Introspection.PgReport name with

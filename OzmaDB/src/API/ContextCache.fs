@@ -200,6 +200,47 @@ let private collectBrokenObjects
           | Some entityRef -> broken roleRef.Schema (sprintf "Role %O for entity %O" roleRef entityRef) e
           | None -> broken roleRef.Schema (sprintf "Role %O" roleRef) e ]
 
+// Only calculated for the root-only migration preview. Bound the response and
+// compare one role at a time to avoid materializing both full grant matrices.
+let private permissionChanges oldLayout (oldPermissions: Permissions) newLayout (newPermissions: Permissions) =
+    let roles (permissions: Permissions) =
+        seq {
+            for KeyValue(schema, info) in permissions.Schemas do
+                for KeyValue(name, _) in info.Roles do
+                    yield ({ Schema = schema; Name = name }: ResolvedRoleRef)
+        }
+
+    let grants layout (permissions: Permissions) role =
+        match permissions.Find role with
+        | Some(Ok resolved) -> OzmaDB.Permissions.Entity.roleGrants layout resolved
+        | _ -> Map.empty
+
+    let limit = 1000
+
+    let changes =
+        seq {
+            for role in Seq.append (roles oldPermissions) (roles newPermissions) |> Seq.distinct do
+                let before = grants oldLayout oldPermissions role
+                let after = grants newLayout newPermissions role
+
+                for key in Set.union (Map.keysSet before) (Map.keysSet after) do
+                    let previous = Map.findWithDefault key [] before
+                    let current = Map.findWithDefault key [] after
+
+                    if previous <> current then
+                        yield
+                            { Role = role
+                              Entity = fst key
+                              Field = snd key
+                              Before = List.toArray previous
+                              After = List.toArray current }
+        }
+        |> Seq.truncate (limit + 1)
+        |> Seq.toArray
+
+    { Changes = Array.truncate limit changes
+      Truncated = changes.Length > limit }
+
 let private isResolveError (e: exn) =
     match e with
     | :? ResolveLayoutException
@@ -259,7 +300,7 @@ type private CachedState =
 // Memoized role-restricted views for one compiled user view, tied to the layout they were
 // computed against.
 type private RoleViewEntry(layout: Layout) =
-    let views = ConcurrentDictionary<ResolvedRoleRef, CompiledViewExpr>()
+    let views = ConcurrentDictionary<ResolvedRoleRef, Lazy<CompiledViewExpr>>()
     member this.Layout = layout
     member this.Views = views
 
@@ -338,17 +379,30 @@ type ContextCacheStore(cacheParams: ContextCacheParams, realtime: Realtime.Feed)
             // Should not happen, but never serve a view restricted against a different layout.
             restrictViewToRole layout role compiled
         else
-            match entry.Views.TryGetValue roleRef with
-            | (true, applied) ->
-                OzmaDB.Metrics.roleViewCacheHit ()
-                applied
-            | (false, _) ->
-                OzmaDB.Metrics.roleViewCacheMiss ()
-                // Deliberately not memoizing failures: applying permissions raises when access is
-                // denied, and that check has to run again on the next request.
-                let applied = restrictViewToRole layout role compiled
-                entry.Views.[roleRef] <- applied
-                applied
+            let applied =
+                match entry.Views.TryGetValue roleRef with
+                | true, cached ->
+                    OzmaDB.Metrics.roleViewCacheHit ()
+                    cached
+                | _ ->
+                    let pending = lazy (restrictViewToRole layout role compiled)
+                    let winner = entry.Views.GetOrAdd(roleRef, pending)
+
+                    if obj.ReferenceEquals(winner, pending) then
+                        OzmaDB.Metrics.roleViewCacheMiss ()
+                    else
+                        OzmaDB.Metrics.roleViewCacheHit ()
+
+                    winner
+
+            try
+                applied.Value
+            with _ ->
+                // Remove only this failed computation, never a later retry for the same role.
+                entry.Views.TryRemove(System.Collections.Generic.KeyValuePair(roleRef, applied))
+                |> ignore
+
+                reraise ()
 
     let clearCaches () =
         anonymousViewsCache.Clear()
@@ -1945,7 +1999,8 @@ for insert into
                             { Ok = false
                               Errors = [ migrationErrorItem e ]
                               Ddl = []
-                              BrokenObjects = [] }
+                              BrokenObjects = []
+                              PermissionChanges = None }
 
                         let checkCommitCallbacks layout =
                             task {
@@ -1990,7 +2045,15 @@ for insert into
                                     { Ok = List.isEmpty errors
                                       Errors = errors
                                       Ddl = ddl
-                                      BrokenObjects = validated.BrokenObjects |> List.map (fun broken -> broken.Name) }
+                                      BrokenObjects = validated.BrokenObjects |> List.map (fun broken -> broken.Name)
+                                      PermissionChanges =
+                                        Some(
+                                            permissionChanges
+                                                oldState.Context.Layout
+                                                oldState.Context.Permissions
+                                                validated.Layout
+                                                validated.Permissions
+                                        ) }
                             }
 
                         try
@@ -2001,7 +2064,8 @@ for insert into
                                     { Ok = List.isEmpty errors
                                       Errors = errors
                                       Ddl = []
-                                      BrokenObjects = [] }
+                                      BrokenObjects = []
+                                      PermissionChanges = None }
                             else
                                 let! localSuccess = cachedStateLock.WaitAsync(0)
 
