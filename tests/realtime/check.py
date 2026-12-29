@@ -391,6 +391,29 @@ def run():
                 {"query": f"select distinct id, name from {STUDENTS} order by id"},
                 [("full", None, update("students", a, name="distinct"))],
             )
+            # Ties, NULL and a changed group key must match a fresh HTTP result.
+            tx(update("students", a, score=10, teacher=teacher), update("students", b, score=10, teacher=teacher))
+            check_stream(
+                ws,
+                {"query": f"select distinct score from {STUDENTS} order by score nulls last"},
+                [("full", None, update("students", a, score=None))],
+            )
+            check_stream(
+                ws,
+                {
+                    "query": "select id, row_number() over (partition by teacher order by score nulls last, id) as rn "
+                    f"from {STUDENTS} order by id"
+                },
+                [("full", None, update("students", a, teacher=None, score=10))],
+            )
+            check_stream(
+                ws,
+                {
+                    "query": "select teacher, sum(score) filter (where score > 5) as total "
+                    f"from {STUDENTS} group by teacher order by teacher"
+                },
+                [("aggregate", None, update("students", b, teacher=None, score=2))],
+            )
             check_reconnect(ws, roster, a)
 
     with fixture() as (_, (a, b, _, _, e), payment, _):

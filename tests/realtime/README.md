@@ -10,6 +10,15 @@ It leaves unused tickets behind for 30 seconds.
 uv run --with pytest --with httpx --with "psycopg[binary]" --with "websockets>=12" pytest tests/realtime/test_realtime.py
 ```
 
+For the external SQL test only, start the isolated server with a short interval.
+Use the default interval for other tests so periodic frames don't interfere with assertions.
+
+```sh
+OzmaDB__Realtime__ReconcileSeconds=2 OZMADB_TEST_CONFIG=dev/config.worker-test.json tests/introspection/run_server.sh --background
+OZMADB_TEST_RECONCILE=1 uv run --with pytest --with httpx --with "psycopg[binary]" --with "websockets>=12" pytest tests/realtime/test_realtime.py -k external_sql
+tests/introspection/run_server.sh --stop
+```
+
 `test_auth.py` checks token expiry, regions and read limits. It issues tokens itself, so it needs a server with
 security enabled.
 

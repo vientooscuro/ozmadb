@@ -14,6 +14,7 @@ open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.Caching.Memory
 open Microsoft.Extensions.Logging
+open Microsoft.Extensions.Configuration
 open Giraffe
 open Newtonsoft.Json
 open OzmaDB.OzmaQL.AST
@@ -663,6 +664,7 @@ let private stream
     (logger: ILogger)
     (socket: WebSocket)
     (session: Ticket)
+    (reconcileSeconds: int)
     (stop: CancellationTokenSource)
     (abort: CancellationToken)
     =
@@ -673,6 +675,32 @@ let private stream
         let notify () = signal.Writer.TryWrite(()) |> ignore
         let subscription = ref emptySubscription
         let status = ref WebSocketCloseStatus.NormalClosure
+
+        // External SQL and commits on other processes don't touch this feed. Stagger
+        // full HTTP rechecks across sockets. Coalesce ticks with pending notifications
+        // and keep all sends on the single writer, even during a slow refresh.
+        let reconcile = ref 0
+
+        let interval =
+            if reconcileSeconds <= 0 then
+                Timeout.Infinite
+            else
+                1000 * min 900 reconcileSeconds
+
+        let reconcileTick _ =
+            let current = Volatile.Read(&subscription.contents)
+
+            if current.Topics.Length > 0 || current.Cursors.Length > 0 then
+                Interlocked.Exchange(&reconcile.contents, 1) |> ignore
+                notify ()
+
+        let firstTick =
+            if interval = Timeout.Infinite then
+                Timeout.Infinite
+            else
+                Random.Shared.Next(interval * 4 / 5, interval)
+
+        use _timer = new Timer(TimerCallback reconcileTick, null, firstTick, interval)
 
         // Runs on the committing request's thread for every open socket.
         use _subscription =
@@ -730,13 +758,20 @@ let private stream
                         while not ct.IsCancellationRequested do
                             let! _ = signal.Reader.ReadAsync(ct)
                             let current = Volatile.Read(&subscription.contents)
+                            let recheck = Interlocked.Exchange(&reconcile.contents, 0) <> 0
                             let snapshot = session.Feed.Current current.Topics
+
+                            let topics =
+                                if recheck then
+                                    Map.map (fun _ _ -> -1L) snapshot.Topics
+                                else
+                                    snapshot.Topics
 
                             do!
                                 send (
                                     JsonConvert.SerializeObject(
                                         {| schema = snapshot.Schema
-                                           topics = snapshot.Topics |}
+                                           topics = topics |}
                                     )
                                 )
 
@@ -753,6 +788,10 @@ let private stream
                             for cursor in active do
                                 if not (sent.ContainsKey cursor) then
                                     match tryBaseline db cursor with
+                                    | _ when recheck ->
+                                        // Never diff against a history that may omit external changes.
+                                        sent <- Map.add cursor None sent
+                                        do! send (fallbackFrame cursor).Json
                                     | Some previous when (let name, _, _ = previous.Scope.Saved in name = session.Owner) ->
                                         if isStale snapshot previous then
                                             match answered.TryGetValue cursor with
@@ -833,7 +872,9 @@ let connect: HttpHandler =
                         use stop = CancellationTokenSource.CreateLinkedTokenSource(abort.Token)
                         use _ = stop.Token.Register(fun () -> abort.CancelAfter closeTimeout)
                         stop.CancelAfter remaining
-                        do! stream logger socket session stop abort.Token
+                        let config = ctx.GetService<IConfiguration>()
+                        let seconds = config.GetValue("OzmaDB:Realtime:ReconcileSeconds", 300)
+                        do! stream logger socket session seconds stop abort.Token
                     | _ -> do! socket.CloseAsync(WebSocketCloseStatus.PolicyViolation, "Invalid ticket", abort.Token)
                 with
                 | :? OperationCanceledException

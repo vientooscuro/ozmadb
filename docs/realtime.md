@@ -53,6 +53,18 @@ The Prometheus counters `ozmadb_realtime_refresh_total` and `ozmadb_realtime_pro
 
 Direct SQL writes do not publish to the feed. A topic notification can indicate activity on an entity even if the changed row is outside the visible result. Changes that depend only on time or external sources do not trigger notifications.
 
+## Periodic reconciliation
+
+A connected socket asks for a full HTTP read every `OzmaDB:Realtime:ReconcileSeconds`
+(default 300 seconds, capped at 900, set to 0 to disable). The first tick is staggered
+between 80% and 100% of the interval. This catches changes missing from local history,
+including external SQL writes. Topic-only subscriptions receive revision -1 and cursors
+receive a fallback, using the existing protocol. A cursor with an outstanding reply waits
+for acknowledgement. Schema-only subscriptions require no extra reads. The feed's actual
+revisions stay unchanged. Allow roughly one additional HTTP read per visible subscribed
+view per interval. A hidden tab, editing or frequent reconnects can delay the read.
+The periodic check does not replace routing tickets and writes to the correct process.
+
 ## Several backend processes
 
 The feed, topic IDs, tickets and baselines live in the memory of one process, and nothing synchronizes them between processes. Redis settings do not change this. Route all requests for a database, both HTTP and WebSocket, to the same process. Routing by instance name is enough. Routing by client is not: a write handled by another process never reaches the subscribers of this one, even if every client always talks to the same process.
@@ -61,7 +73,7 @@ Without such routing:
 
 - a ticket issued by one process is unknown to another, which closes the connection with code 1008;
 - topic IDs and cursors from another process are unknown, so clients refetch over HTTP;
-- views miss writes made through other processes until the next local change or reload.
+- views miss writes made through other processes until reconciliation or another full reload.
 
 After a restart or a switch to another process clients get unknown topics or fallbacks and refetch, so no manual action is needed. All connections to one database inside a process share its feed regardless of the credentials. A feed is dropped when neither a cached database context nor a connection uses it.
 

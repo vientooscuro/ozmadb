@@ -106,6 +106,27 @@ def students(api):
         tx(api, {"type": "recursiveDelete", "entity": {"schema": "public", "name": "schemas"}, "id": schema_id})
 
 
+@pytest.mark.skipif(os.getenv("OZMADB_TEST_RECONCILE") != "1", reason="requires ReconcileSeconds=2")
+def test_external_sql_requests_http_recheck(api, students):
+    a, _ = students
+    query = f"select id, score from {STUDENTS} order by id"
+    view = entries(api, query)
+    source = view["realtime"]
+    with psycopg.connect(DATABASE_URL, autocommit=True) as db, open_socket(api) as ws:
+        assert subscribe(ws, view)["topics"] == source["topics"]
+        db.execute(f"update {STUDENTS} set score = 541 where id = %s", (a,))
+        # Topic-only and cursor clients both get a signal. Only one fallback per
+        # cursor is sent until the client has installed another snapshot.
+        expired = dict.fromkeys(source["topics"], -1)
+        assert receive(ws)["topics"] == expired
+        assert receive(ws) == {"fallback": source["cursor"]}
+        assert receive(ws)["topics"] == expired
+        assert receive(ws)["topics"] == expired
+        fresh = entries(api, query)
+        assert fresh["realtime"]["topics"] == source["topics"]
+        assert fresh["result"]["rows"][0]["values"][1]["value"] == 541
+
+
 def test_custom_entities_restore_refreshes_views(api, students):
     dump = check(api.get("/layouts", params={"schema": SCHEMA}, headers={"Accept": "application/json"}))["schemas"]
     rows = dump[SCHEMA]["customEntities"][SCHEMA]["students"]
