@@ -102,8 +102,8 @@ type CrutchTypeConverter() =
 
     interface IYamlTypeConverter with
         override this.Accepts someType = this.Accepts someType
-        override this.ReadYaml(parser, someType) = this.ReadYaml parser someType
-        override this.WriteYaml(emitter, value, someType) = this.WriteYaml emitter value someType
+        override this.ReadYaml(parser, someType, _) = this.ReadYaml parser someType
+        override this.WriteYaml(emitter, value, someType, _) = this.WriteYaml emitter value someType
 
 [<AbstractClass>]
 type GenericTypeConverter() =
@@ -125,11 +125,17 @@ type GenericTypeConverter() =
 
     override this.ReadYaml (parser: IParser) (someType: Type) : obj =
         let converter = this.GetConverter someType
-        converter.ReadYaml(parser, someType)
+        converter.ReadYaml(parser, someType, (fun t -> this.Deserialize(parser, t)))
 
     override this.WriteYaml (emitter: IEmitter) (value: obj) (someType: Type) : unit =
         let converter = this.GetConverter someType
-        converter.WriteYaml(emitter, value, someType)
+
+        converter.WriteYaml(
+            emitter,
+            value,
+            someType,
+            fun item t -> this.ValueSerializer.SerializeValue(emitter, item, t)
+        )
 
 [<AbstractClass>]
 type SimpleTypeConverter<'a>() =
@@ -183,9 +189,11 @@ type SpecializedUnionConverter<'a>(converter: CrutchTypeConverter) =
 
                 let read =
                     fun (reader: IParser) ->
-                        match nullDeserializer.Deserialize(reader, null, null) with
-                        | (true, _) -> option.NoneValue
-                        | (false, _) ->
+                        let mutable ignored = null
+
+                        if nullDeserializer.Deserialize(reader, option.SomeType.PropertyType, null, &ignored, null) then
+                            option.NoneValue
+                        else
                             let arg = converter.Deserialize(reader, option.SomeType.PropertyType)
 
                             if not option.ValueIsNullable && isNull arg then
@@ -230,8 +238,8 @@ type SpecializedUnionConverter<'a>(converter: CrutchTypeConverter) =
 
     interface IYamlTypeConverter with
         override this.Accepts someType = someType = typeof<'a>
-        override this.ReadYaml(parser, someType) = readYaml parser
-        override this.WriteYaml(emitter, value, someType) = writeYaml value emitter
+        override this.ReadYaml(parser, someType, _) = readYaml parser
+        override this.WriteYaml(emitter, value, someType, _) = writeYaml value emitter
 
 type UnionTypeConverter() =
     inherit SpecializationTypeConverter<SpecializedUnionConverter<obj>>()
@@ -308,8 +316,8 @@ type SpecializedRecordConverter<'a>(converter: CrutchTypeConverter) =
 
     interface IYamlTypeConverter with
         override this.Accepts someType = someType = typeof<'a>
-        override this.ReadYaml(parser, someType) = readYaml parser
-        override this.WriteYaml(emitter, value, someType) = writeYaml value emitter
+        override this.ReadYaml(parser, someType, _) = readYaml parser
+        override this.WriteYaml(emitter, value, someType, _) = writeYaml value emitter
 
 type RecordTypeConverter() =
     inherit SpecializationTypeConverter<SpecializedRecordConverter<obj>>()
@@ -320,7 +328,7 @@ type SpecializedMapConverter<'k, 'v when 'k: comparison>(converter: CrutchTypeCo
     interface IYamlTypeConverter with
         override this.Accepts someType = someType = typeof<Map<'k, 'v>>
 
-        override this.ReadYaml(parser: IParser, someType: Type) =
+        override this.ReadYaml(parser: IParser, someType: Type, _) =
             let seq = converter.Deserialize<Dictionary<'k, 'v>>(parser)
 
             seq
@@ -329,7 +337,7 @@ type SpecializedMapConverter<'k, 'v when 'k: comparison>(converter: CrutchTypeCo
             |> Map.ofSeq
             :> obj
 
-        override this.WriteYaml(emitter, value, someType) = failwith "Not implemented"
+        override this.WriteYaml(emitter, value, someType, _) = failwith "Not implemented"
 
 type MapTypeConverter() =
     inherit GenericTypeConverter()
@@ -346,11 +354,11 @@ type SpecializedSetConverter<'k when 'k: comparison>(converter: CrutchTypeConver
     interface IYamlTypeConverter with
         override this.Accepts someType = someType = typeof<Set<'k>>
 
-        override this.ReadYaml(parser: IParser, someType: Type) =
+        override this.ReadYaml(parser: IParser, someType: Type, _) =
             let seq = converter.Deserialize<List<'k>>(parser)
             seq |> Set.ofSeq :> obj
 
-        override this.WriteYaml(emitter, value, someType) = failwith "Not implemented"
+        override this.WriteYaml(emitter, value, someType, _) = failwith "Not implemented"
 
 type SetTypeConverter() =
     inherit GenericTypeConverter()

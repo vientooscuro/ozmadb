@@ -1667,7 +1667,7 @@ type private SourcePrivilegesYamlConverter<'ref when 'ref: comparison>() =
             let converter =
                 SpecializedRecordConverter<SourcePrivileges<'ref>>(this) :> IYamlTypeConverter
 
-            downcast converter.ReadYaml(parser, typeof<SourcePrivileges<'ref>>)
+            downcast converter.ReadYaml(parser, typeof<SourcePrivileges<'ref>>, (fun t -> this.Deserialize(parser, t)))
 
     override this.WriteTypedYaml _emitter _value = raise <| NotSupportedException()
 
