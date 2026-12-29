@@ -40,6 +40,19 @@ let private sqlDuration =
         HistogramConfiguration(LabelNames = [| "kind" |], Buckets = durationBuckets)
     )
 
+let private timeJobLag =
+    Metrics.CreateHistogram(
+        "ozmadb_time_job_lag_seconds",
+        "Age of the oldest eligible unlocked job selected from each queue, including retries.",
+        HistogramConfiguration(
+            LabelNames = [| "queue" |],
+            Buckets = [| 0.1; 0.5; 1.; 5.; 10.; 30.; 60.; 300.; 900.; 3600.; 21600.; 86400. |]
+        )
+    )
+
+let observeTimeJobLag (queue: string) (seconds: float) =
+    timeJobLag.WithLabels(queue).Observe(max 0.0 seconds)
+
 let private roleViewCacheEvents =
     Metrics.CreateCounter(
         "ozmadb_role_view_cache_total",

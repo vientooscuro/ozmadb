@@ -17,6 +17,7 @@ module SQL = OzmaDB.SQL.Utils
 [<NoEquality; NoComparison>]
 type ClaimedActionSchedule =
     { Id: int
+      Version: string
       Attempts: int
       DueAt: Instant
       Action: ActionRef
@@ -55,7 +56,13 @@ let private parseClaimedActionSchedule
         | SQL.VNull -> JObject()
         | v -> failwithf "Invalid action schedule args value: %O" v
 
+    let version =
+        match get 6 with
+        | SQL.VString value -> value
+        | v -> failwithf "Invalid claim version: %O" v
+
     { Id = parseInt 0
+      Version = version
       Action =
         { Schema = parseName 1
           Name = parseName 2 }
@@ -100,8 +107,7 @@ claimed AS (
   FOR UPDATE OF s SKIP LOCKED
 )
 UPDATE %s AS s
-SET locked_until = transaction_timestamp() + make_interval(secs => %s),
-    attempts = s.attempts + 1
+SET locked_until = transaction_timestamp() + make_interval(secs => %s)
 FROM claimed AS c
 JOIN public.schemas AS sch ON sch.id = c.schema_id
 WHERE s.id = c.id
@@ -110,8 +116,9 @@ RETURNING
   sch.name,
   s.action_name,
   c.due_at,
-  s.attempts,
-  s.args
+  s.attempts + 1,
+  s.args,
+  s.xmin::text
 """
                 schedulesTableName
                 schedulesTableName
@@ -166,26 +173,27 @@ let failClaimedActionSchedule
                     sprintf
                         """
 UPDATE %s
-SET last_run_at = CASE WHEN schedule_type = 'ONCE' THEN last_run_at ELSE @0 END,
+SET last_run_at = CASE WHEN schedule_type = 'ONCE' THEN last_run_at ELSE @1 END,
     is_enabled = CASE WHEN schedule_type = 'ONCE' THEN FALSE ELSE is_enabled END,
     locked_until = NULL,
     attempts = 0,
     last_error = %s
-WHERE id = %s
+WHERE id = %s AND xmin::text = @0
 """
                         schedulesTableName
                         errorSql
                         (SQL.renderSqlInt schedule.Id)
 
-                (q, Map.singleton 0 (SQL.VDateTime schedule.DueAt))
+                (q, Map.singleton 1 (SQL.VDateTime schedule.DueAt))
             else
                 let q =
                     sprintf
                         """
 UPDATE %s
 SET locked_until = transaction_timestamp() + make_interval(secs => %s),
+    attempts = attempts + 1,
     last_error = %s
-WHERE id = %s
+WHERE id = %s AND xmin::text = @0
 """
                         schedulesTableName
                         (SQL.renderSqlInt (min 300 (schedule.Attempts * 5)))
@@ -194,6 +202,6 @@ WHERE id = %s
 
                 (q, Map.empty)
 
-        let! _ = query.ExecuteNonQuery q args cancellationToken
+        let! _ = query.ExecuteNonQuery q (Map.add 0 (SQL.VString schedule.Version) args) cancellationToken
         return ()
     }

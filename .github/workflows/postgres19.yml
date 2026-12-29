@@ -1,0 +1,45 @@
+name: PostgreSQL 19 regression tests
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:19@sha256:f8f9045d6c44914ba11f543c384de341695e210d2af440c6b82a409de20a80c6
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 55439:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: ./global.json
+      - name: Create isolated worker database
+        run: |
+          docker exec -i ${{ job.services.postgres.id }} psql -v ON_ERROR_STOP=1 -U postgres <<'SQL'
+          CREATE ROLE ozmadb_worker_test LOGIN PASSWORD 'ozmadb_worker_test';
+          CREATE DATABASE ozmadb_worker_test OWNER ozmadb_worker_test;
+          \c ozmadb_worker_test
+          ALTER SCHEMA public OWNER TO ozmadb_worker_test;
+          SQL
+      - name: Check workers and permission changes
+        env:
+          OZMADB_TEST_CONFIG: dev/config.worker-test.json
+          OZMADB_TEST_DATABASE_URL: postgresql://ozmadb_worker_test:ozmadb_worker_test@localhost:55439/ozmadb_worker_test
+          DOTNET_ROLL_FORWARD: Major
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          pip install pytest httpx 'psycopg[binary]'
+          trap 'sh tests/introspection/run_server.sh --stop' EXIT
+          sh tests/introspection/run_server.sh --background
+          OZMADB_TEST_URL=http://127.0.0.1:5099 pytest -q tests/permissions/test_migration_access.py
+          pytest -q tests/workers -k 'cancel_after_claim or schedule_runs_during_trigger_backlog or stop_after_max_attempts or outbox_permanent or recovers_expired or callbacks_are_retried'

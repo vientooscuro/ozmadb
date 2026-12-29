@@ -568,6 +568,10 @@ let private setupOutboxWorker (webAppBuilder: WebApplicationBuilder) =
             outboxWorkerSection.GetValue("CallbackMaxRunTime", defaultOutboxWorkerSettings.CallbackMaxRunTime)
           ShutdownGracePeriod =
             outboxWorkerSection.GetValue("ShutdownGracePeriod", defaultOutboxWorkerSettings.ShutdownGracePeriod)
+          RetryClientErrors =
+            outboxWorkerSection.GetValue("RetryClientErrors", defaultOutboxWorkerSettings.RetryClientErrors)
+          PayloadRetentionDays =
+            outboxWorkerSection.GetValue("PayloadRetentionDays", defaultOutboxWorkerSettings.PayloadRetentionDays)
           Worker = getInstanceWorkerSettings outboxWorkerSection }
 
     ignore

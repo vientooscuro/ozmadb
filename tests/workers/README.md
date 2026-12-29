@@ -3,7 +3,7 @@
 They need PostgreSQL on `localhost:55439` with the role and database `ozmadb_worker_test`:
 
 ```sh
-docker run -d --name ozmadb-worker-pg -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:55439:5432 postgres:16
+docker run -d --name ozmadb-worker-pg -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:55439:5432 postgres:19
 docker exec -i ozmadb-worker-pg psql -U postgres <<SQL
 create role ozmadb_worker_test login password 'ozmadb_worker_test';
 create database ozmadb_worker_test owner ozmadb_worker_test;

@@ -62,17 +62,68 @@ type TimeTriggersWorker
     // Failures are saved even during shutdown, so that the job does not wait for its lease to expire.
     let persistTimeout = TimeSpan.FromSeconds(10.0)
 
+    // A worker loop reuses its connection string object. Forget its quota when the loop goes away.
+    let bursts = System.Runtime.CompilerServices.ConditionalWeakTable<string, int ref>()
+
     // SSI is not needed here: FOR UPDATE SKIP LOCKED already guarantees exclusive claims.
     let claimNextDue (connectionString: string) (cancellationToken: CancellationToken) : Task<ClaimedJob option> =
         withShortTransaction loggerFactory connectionString cancellationToken
         <| fun query ->
             task {
-                match! tryClaimDueTimeTrigger query maxAttempts leaseSeconds cancellationToken with
-                | Some task -> return Some(CJTimeTrigger task)
-                | None ->
-                    let! schedule = tryClaimDueActionSchedule query leaseSeconds cancellationToken
-                    return Option.map CJActionSchedule schedule
+                let burst = bursts.GetValue(connectionString, (fun _ -> ref 0))
+
+                let claimTime () =
+                    task {
+                        let! job = tryClaimDueTimeTrigger query maxAttempts leaseSeconds cancellationToken
+                        return Option.map CJTimeTrigger job
+                    }
+
+                let claimSchedule () =
+                    task {
+                        let! job = tryClaimDueActionSchedule query leaseSeconds cancellationToken
+                        return Option.map CJActionSchedule job
+                    }
+
+                let first, second =
+                    if burst.Value >= 8 then
+                        claimSchedule, claimTime
+                    else
+                        claimTime, claimSchedule
+
+                let! preferred = first ()
+
+                let! claimed =
+                    match preferred with
+                    | Some _ -> Task.FromResult preferred
+                    | None -> second ()
+
+                burst.Value <-
+                    match claimed with
+                    | Some(CJTimeTrigger _) -> burst.Value % 8 + 1
+                    | _ -> 0
+
+                return claimed
             }
+
+    // The short claim transaction releases its lock before opening the job context.
+    // Recheck the exact row version on every execution (including SSI retries). A concurrent
+    // edit, deletion or new lease invalidates the old claim. Hold the lock through commit.
+    let lockClaim (query: QueryConnection) (job: ClaimedJob) cancellationToken =
+        task {
+            let table, id, version =
+                match job with
+                | CJTimeTrigger t -> "public.time_trigger_tasks", t.Id, t.Version
+                | CJActionSchedule s -> "public.action_schedules", s.Id, s.Version
+
+            let sql =
+                sprintf "SELECT id FROM %s WHERE id = @0 AND xmin::text = @1 FOR UPDATE" table
+
+            let args =
+                Map.ofList [ 0, OzmaDB.SQL.AST.VInt id; 1, OzmaDB.SQL.AST.VString version ]
+
+            let! row = query.ExecuteRowValuesQuery sql args cancellationToken
+            return Option.isSome row
+        }
 
     let persistFailure (connectionString: string) (job: ClaimedJob) (error: string) : Task =
         task {
@@ -82,7 +133,7 @@ type TimeTriggersWorker
                 withShortTransaction loggerFactory connectionString cts.Token (fun query ->
                     task {
                         match job with
-                        | CJTimeTrigger task -> do! failClaimedTimeTrigger query task.Id task.Attempts error cts.Token
+                        | CJTimeTrigger task -> do! failClaimedTimeTrigger query task error cts.Token
                         | CJActionSchedule schedule ->
                             do! failClaimedActionSchedule query schedule maxAttempts error cts.Token
                     })
@@ -165,10 +216,25 @@ type TimeTriggersWorker
             match! claimNextDue connectionString cancellationToken with
             | None -> return false
             | Some job ->
-                let run ctx api =
+                let queue, dueAt =
                     match job with
-                    | CJTimeTrigger task -> runTimeTrigger ctx api task
-                    | CJActionSchedule schedule -> runActionSchedule ctx api schedule
+                    | CJTimeTrigger trigger -> "trigger", trigger.DueAt
+                    | CJActionSchedule schedule -> "schedule", schedule.DueAt
+
+                let lag = NodaTime.SystemClock.Instance.GetCurrentInstant() - dueAt
+                OzmaDB.Metrics.observeTimeJobLag queue lag.TotalSeconds
+
+                let run (ctx: IContext) api =
+                    task {
+                        let! current = lockClaim ctx.Transaction.Connection.Query job ctx.CancellationToken
+
+                        if current then
+                            match job with
+                            | CJTimeTrigger trigger -> return! runTimeTrigger ctx api trigger
+                            | CJActionSchedule schedule -> return! runActionSchedule ctx api schedule
+                        else
+                            return Ok()
+                    }
 
                 let! result =
                     runInstanceJob

@@ -19,6 +19,7 @@ module SQL = OzmaDB.SQL.Utils
 [<NoEquality; NoComparison>]
 type ClaimedTimeTriggerTask =
     { Id: int
+      Version: string
       Attempts: int
       DueAt: Instant
       OffsetValue: int
@@ -106,7 +107,13 @@ let private parseClaimedTask (row: (SQL.SQLName * SQL.SimpleValueType * SQL.Valu
               Name = parseName 3 }
           Name = parseName 4 }
 
+    let version =
+        match get 13 with
+        | SQL.VString value -> value
+        | v -> failwithf "Invalid claim version: %O" v
+
     { Id = parseInt 0
+      Version = version
       Trigger = triggerRef
       EventEntity =
         { Schema = parseName 5
@@ -145,8 +152,7 @@ WITH claimed AS (
   FOR UPDATE SKIP LOCKED
 )
 UPDATE %s AS q
-SET locked_until = transaction_timestamp() + make_interval(secs => %s),
-    attempts = q.attempts + 1
+SET locked_until = transaction_timestamp() + make_interval(secs => %s)
 FROM claimed
 WHERE q.id = claimed.id
 RETURNING
@@ -162,7 +168,8 @@ RETURNING
   q.offset_value,
   q.offset_unit,
   q.due_at,
-  q.attempts
+  q.attempts + 1,
+  q.xmin::text
 """
                 queueTableName
                 (SQL.renderSqlInt maxAttempts)
@@ -242,8 +249,7 @@ ON CONFLICT (%s) DO NOTHING
 
 let failClaimedTimeTrigger
     (query: QueryConnection)
-    (taskId: int)
-    (attempts: int)
+    (claimed: ClaimedTimeTriggerTask)
     (error: string)
     (cancellationToken: CancellationToken)
     : Task =
@@ -252,18 +258,16 @@ let failClaimedTimeTrigger
             sprintf
                 """
 UPDATE %s
-SET due_at = transaction_timestamp() + make_interval(secs => %s),
-    locked_until = NULL,
+SET locked_until = transaction_timestamp() + make_interval(secs => %s),
+    attempts = attempts + 1,
     last_error = %s
-WHERE id = %s AND attempts = %s
+WHERE id = %s AND xmin::text = @0
 """
                 queueTableName
-                (SQL.renderSqlInt (min 300 (attempts * 5)))
+                (SQL.renderSqlInt (min 300 (claimed.Attempts * 5)))
                 (SQL.renderSqlErrorText error)
-                (SQL.renderSqlInt taskId)
-                // The row may have been scheduled anew in the meantime.
-                (SQL.renderSqlInt attempts)
+                (SQL.renderSqlInt claimed.Id)
 
-        let! _ = query.ExecuteNonQuery q Map.empty cancellationToken
+        let! _ = query.ExecuteNonQuery q (Map.singleton 0 (SQL.VString claimed.Version)) cancellationToken
         return ()
     }

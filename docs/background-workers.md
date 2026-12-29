@@ -29,13 +29,19 @@ A renamed trigger, or one moved to another schema or entity, counts as a new one
 
 Time triggers are not supported for system entities: those in the `public` schema and in schemas from the preload file. Such a trigger is refused, unless `allow_broken` is set. Then its time fields are ignored, and its other events still work. When a database from an older version has such triggers, OzmaDB sets `allow_broken` for them at startup and logs a warning.
 
+Each instance checks for a due scheduled action before taking a ninth consecutive time trigger. This bounds the number of intervening jobs, not their duration. The histogram `ozmadb_time_job_lag_seconds` records age at claim by queue, including retry delays. Daily schedules still use the current database day and do not backfill missed days.
+
+A worker locks and checks the claimed row version again in the job transaction. Deleting or rescheduling the underlying event before that check cancels the old run. Once execution starts, concurrent changes to the task wait for the transaction to finish. Use the outbox for external effects.
+
 A trigger or a scheduled action is cancelled after `OzmaDB:TimeTriggersWorker:MaxRunTime` (`00:10:00` by default). If OzmaDB is killed in the middle of a job, the job is started again a minute after this time has passed.
 
 ### Failed jobs
 
+The original trigger deadline stays in `due_at`, including on retries and in the fired history. The queue uses `locked_until` both for active leases and for retry delays. Only persisted failures increment `attempts`, so a crash during the final attempt leaves it eligible for recovery after lease expiry.
+
 A failed job is rolled back and started again after 5 seconds, then 10, and so on up to 5 minutes. After `OzmaDB:TimeTriggersWorker:MaxAttempts` attempts (100 by default, about 6 hours) OzmaDB logs an error and gives up. The last error stays in `last_error`:
 
-- **Time triggers.** The task stays in `public.time_trigger_tasks` and is not started any more. Change the time in the row to schedule it again. To retry all such tasks after fixing the cause, run `UPDATE public.time_trigger_tasks SET attempts = 0, due_at = now() WHERE attempts >= 100` in the database.
+- **Time triggers.** The task stays in `public.time_trigger_tasks` and is not started any more. Change the time in the row to schedule it again. To retry all such tasks after fixing the cause, run `UPDATE public.time_trigger_tasks SET attempts = 0, locked_until = NULL WHERE attempts >= 100` in the database.
 - **Daily schedules.** Only the current run is given up: `last_run_at` is set, `attempts` is reset, and the schedule runs again at its next time. A long outage never stops a daily schedule for good. To repeat the run earlier, clear `last_run_at`.
 - **One-time schedules.** The schedule is disabled, and `last_run_at` stays empty. Set `is_enabled` to `true` to start it again.
 
@@ -45,9 +51,13 @@ A failed job is rolled back and started again after 5 seconds, then 10, and so o
 
 Delivery is still at-least-once: if OzmaDB is killed after the request is sent and before the outcome is saved, the request is sent again. Pass an idempotency key if the receiver supports it. During a normal shutdown OzmaDB finishes the current request first, so give it at least 30 seconds to stop (`docker stop` waits only 10 by default).
 
-A request that fails, or gets any status except 2xx, is sent again, whatever its method is. By default there are up to 5 retries (`maxRetries` in the call, `OzmaDB:JavaScript:Outbox:MaxRetries` in the config), and the delay grows from 5 seconds to 5 minutes. Pass `maxRetries: 0` for a request that must not be repeated after a timeout or an error.
+By default, 4xx responses are final except 408, 425 and 429. Set `OzmaDB:OutboxWorker:RetryClientErrors` to true to retry all 4xx responses as in earlier versions. Other non-2xx statuses and transport failures are retried regardless of method. By default there are up to 5 retries (`maxRetries` in the call, `OzmaDB:JavaScript:Outbox:MaxRetries` in the config), and the delay grows from 5 seconds to 5 minutes. Pass `maxRetries: 0` for a request that must not be repeated after a timeout or an error.
 
-The action from `onResponse` runs in its own transaction after the last attempt. If it fails, its changes are rolled back and the error is saved to `callback_error`. It is started again only after a conflict with another transaction, and only if it has not sent unsafe HTTP requests. An action is cancelled after `OzmaDB:OutboxWorker:CallbackMaxRunTime` (`00:10:00` by default), and during shutdown after `OzmaDB:OutboxWorker:ShutdownGracePeriod` (`00:00:20` by default, counted from the start of the shutdown). A cancelled action counts as failed. The request is not sent again in any of these cases. If OzmaDB is killed before the action finishes, `callback_completed_at` stays empty.
+The action from `onResponse` runs in its own transaction after the last attempt. If it fails, its changes are rolled back and the error is saved to `callback_error`. A transaction conflict can restart the action if it has not sent unsafe HTTP requests. An action is cancelled after `OzmaDB:OutboxWorker:CallbackMaxRunTime` (`00:10:00` by default), and during shutdown after `OzmaDB:OutboxWorker:ShutdownGracePeriod` (`00:00:20` by default, counted from the start of the shutdown). A cancelled action counts as failed. The request is not sent again in any of these cases. Callbacks have an independent worker with its own parallelism budget using the same worker settings. Completion order may differ from delivery order.
+
+After delivery commits, a non-null `locked_until` marks a pending callback. The response is stored up to the configured HTTP response limit with NUL characters removed, then shortened to 4,000 characters after the callback. A crash before callback commit leaves it available after lease expiry (maximum runtime plus one minute). Use `messageId` to deduplicate external effects across restarts. Completed messages from older versions with no lease are never replayed automatically.
+
+Set `OzmaDB:OutboxWorker:PayloadRetentionDays` to a positive number to enable hourly redaction. Default 0 preserves existing data. The worker clears URLs, headers, bodies, callback arguments and error details in batches of 500 after the retention period from callback completion or delivery without a callback. Status, timestamps, attempts and error markers remain. Pending callbacks and deliveries are excluded.
 
 ## HTTP requests
 

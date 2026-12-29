@@ -139,13 +139,56 @@ RETURNING
         | Some row -> return Some(parseClaimedOutboxMessage row)
     }
 
-let private maxResponseBodyLength = 4000
+// A completed delivery with a non-null lease is a durable callback job.
+// Legacy completed messages have no lease and must never be replayed automatically.
+let tryClaimCallback (query: QueryConnection) (leaseSeconds: int) (ct: CancellationToken) =
+    task {
+        let q =
+            """
+WITH claimed AS (
+  SELECT id FROM public.outbox_messages
+  WHERE completed_at IS NOT NULL AND callback_completed_at IS NULL
+    AND callback_schema IS NOT NULL AND callback_name IS NOT NULL
+    AND locked_until <= transaction_timestamp()
+  ORDER BY locked_until, id LIMIT 1 FOR UPDATE SKIP LOCKED
+)
+UPDATE public.outbox_messages m
+SET locked_until = transaction_timestamp() + make_interval(secs => @0)
+FROM claimed c WHERE m.id = c.id
+RETURNING m.id, m.method, m.url, '{}'::jsonb, null::text, m.timeout_ms,
+          m.max_retries, m.retry_base_delay_ms, m.attempts,
+          m.callback_schema, m.callback_name, m.callback_args, m.last_error, m.locked_until, m.last_response_body, m.last_status_code
+"""
 
-let private renderResponseBody (text: string) =
-    if String.IsNullOrEmpty text then
-        "NULL"
-    else
-        SQL.renderSqlTruncatedString maxResponseBodyLength text
+        match! query.ExecuteRowValuesQuery q (Map.singleton 0 (SQL.VInt leaseSeconds)) ct with
+        | None -> return None
+        | Some row ->
+            let _, _, error = row.[12]
+            let _, _, lease = row.[13]
+
+            let deliveryError =
+                match error with
+                | SQL.VString err -> Some err
+                | _ -> None
+
+            let _, _, response = row.[14]
+            let _, _, code = row.[15]
+
+            let body =
+                match response with
+                | SQL.VString text -> text
+                | _ -> ""
+
+            let status =
+                match code with
+                | SQL.VInt value -> Some value
+                | _ -> None
+
+            return Some(parseClaimedOutboxMessage row, status, body, deliveryError, lease)
+    }
+
+let private responseArgs (body: string) =
+    Map.singleton 0 (SQL.VString(body.Replace("\000", "")))
 
 let completeClaimedOutboxMessage
     (query: QueryConnection)
@@ -162,18 +205,17 @@ let completeClaimedOutboxMessage
                 """
 UPDATE %s
 SET completed_at = transaction_timestamp(),
-    locked_until = NULL,
+    locked_until = CASE WHEN callback_name IS NOT NULL THEN transaction_timestamp() END,
     last_status_code = %s,
     last_error = NULL,
-    last_response_body = %s
-WHERE id = %s
+    last_response_body = CASE WHEN callback_name IS NOT NULL THEN @0 ELSE left(nullif(@0, ''), 4000) END
+WHERE id = %s AND completed_at IS NULL
 """
                 outboxTableName
                 (SQL.renderSqlInt statusCode)
-                (renderResponseBody responseBody)
                 (SQL.renderSqlInt messageId)
 
-        let! _ = query.ExecuteNonQuery q Map.empty cancellationToken
+        let! _ = query.ExecuteNonQuery q (responseArgs responseBody) cancellationToken
         return ()
     }
 
@@ -183,6 +225,7 @@ WHERE id = %s
 let recordCallbackOutcome
     (query: QueryConnection)
     (messageId: int)
+    (lease: SQL.Value)
     (error: string option)
     (cancellationToken: CancellationToken)
     : Task =
@@ -197,27 +240,42 @@ let recordCallbackOutcome
                 """
 UPDATE %s
 SET callback_completed_at = transaction_timestamp(),
+    locked_until = NULL,
+    last_response_body = left(nullif(last_response_body, ''), 4000),
     callback_error = %s
-WHERE id = %s AND callback_completed_at IS NULL
+WHERE id = %s AND callback_completed_at IS NULL AND locked_until = @0
 """
                 outboxTableName
                 errorSql
                 (SQL.renderSqlInt messageId)
 
-        let! _ = query.ExecuteNonQuery q Map.empty cancellationToken
+        let! count = query.ExecuteNonQuery q (Map.singleton 0 lease) cancellationToken
+
+        if count <> 1 && Option.isNone error then
+            failwith "Outbox callback lease expired"
+
         return ()
     }
 
 let failClaimedOutboxMessage
     (query: QueryConnection)
     (message: ClaimedOutboxMessage)
+    (retryClientErrors: bool)
+    (responseBody: string)
     (statusCode: int option)
     (error: string)
     (cancellationToken: CancellationToken)
     : Task =
     task {
         let errorSql = SQL.renderSqlErrorText error
-        let attemptsExceeded = message.Attempts > message.MaxRetries
+
+        let permanentFailure =
+            match statusCode with
+            | Some code when code >= 400 && code < 500 && not retryClientErrors ->
+                code <> 408 && code <> 425 && code <> 429
+            | _ -> false
+
+        let attemptsExceeded = permanentFailure || message.Attempts > message.MaxRetries
 
         let retrySeconds =
             let exponent = message.Attempts - 1 |> max 0 |> min 30
@@ -235,10 +293,11 @@ let failClaimedOutboxMessage
                     """
 UPDATE %s
 SET completed_at = transaction_timestamp(),
-    locked_until = NULL,
+    locked_until = CASE WHEN callback_name IS NOT NULL THEN transaction_timestamp() END,
+    last_response_body = CASE WHEN callback_name IS NOT NULL THEN @0 ELSE left(nullif(@0, ''), 4000) END,
     last_status_code = %s,
     last_error = %s
-WHERE id = %s
+WHERE id = %s AND completed_at IS NULL
 """
                     outboxTableName
                     statusCodeSql
@@ -252,7 +311,7 @@ SET due_at = transaction_timestamp() + make_interval(secs => %s),
     locked_until = NULL,
     last_status_code = %s,
     last_error = %s
-WHERE id = %s
+WHERE id = %s AND completed_at IS NULL
 """
                     outboxTableName
                     (SQL.renderSqlInt retrySeconds)
@@ -260,6 +319,36 @@ WHERE id = %s
                     errorSql
                     (SQL.renderSqlInt message.Id)
 
-        let! _ = query.ExecuteNonQuery q Map.empty cancellationToken
+        let args =
+            if attemptsExceeded then
+                responseArgs responseBody
+            else
+                Map.empty
+
+        let! _ = query.ExecuteNonQuery q args cancellationToken
         return ()
+    }
+
+let redactCompleted (query: QueryConnection) (days: int) (ct: CancellationToken) =
+    task {
+        let q =
+            """
+WITH expired AS (
+  SELECT id FROM public.outbox_messages
+  WHERE completed_at IS NOT NULL AND locked_until IS NULL
+    AND (callback_name IS NULL OR callback_completed_at IS NOT NULL)
+    AND coalesce(callback_completed_at, completed_at) < transaction_timestamp() - make_interval(days => @0)
+    AND url <> '[redacted]'
+  ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED
+)
+UPDATE public.outbox_messages m
+SET url = '[redacted]', headers = '{}'::jsonb, body = NULL, callback_args = NULL,
+    last_response_body = NULL,
+    last_error = CASE WHEN last_error IS NOT NULL THEN '[redacted]' END,
+    callback_error = CASE WHEN callback_error IS NOT NULL THEN '[redacted]' END
+FROM expired e WHERE m.id = e.id
+"""
+
+        let! count = query.ExecuteNonQuery q (Map.singleton 0 (SQL.VInt days)) ct
+        return count = 500
     }

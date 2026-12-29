@@ -23,12 +23,16 @@ type OutboxWorkerSettings =
       CallbackMaxRunTime: TimeSpan
       // A running `onResponse` action is cancelled this long after the start of a shutdown.
       ShutdownGracePeriod: TimeSpan
+      RetryClientErrors: bool
+      PayloadRetentionDays: int
       Worker: InstanceWorkerSettings }
 
 // The host waits for 30 seconds. The grace period leaves time to save the outcome after it.
 let defaultOutboxWorkerSettings =
     { CallbackMaxRunTime = TimeSpan.FromMinutes(10.0)
       ShutdownGracePeriod = TimeSpan.FromSeconds(20.0)
+      RetryClientErrors = false
+      PayloadRetentionDays = 0
       Worker = defaultInstanceWorkerSettings }
 
 type OutboxWorker
@@ -43,7 +47,7 @@ type OutboxWorker
 
     let logger = loggerFactory.CreateLogger<OutboxWorker>()
 
-    // Callbacks run after the message is completed and can't be claimed any more, so the lease covers only the delivery.
+    // Delivery and callback leases are independent.
     let leaseSeconds = max 1 httpPolicy.MaxTimeoutMs / 1000 + 60
     let maxPersistAttempts = 5
 
@@ -109,6 +113,7 @@ type OutboxWorker
         (status: int option)
         (body: string)
         (deliveryError: string option)
+        (lease: OzmaDB.SQL.AST.Value)
         : Task =
         task {
             match claimed.CallbackSchema, claimed.CallbackName with
@@ -168,6 +173,7 @@ type OutboxWorker
                                         recordCallbackOutcome
                                             ctx.Transaction.Connection.Query
                                             claimed.Id
+                                            lease
                                             None
                                             ctx.CancellationToken
 
@@ -180,7 +186,7 @@ type OutboxWorker
                 | Error err ->
                     let! _ =
                         persistOutcome connectionString "callback" claimed.Id (fun query cancellationToken ->
-                            recordCallbackOutcome query claimed.Id (Some err) cancellationToken)
+                            recordCallbackOutcome query claimed.Id lease (Some err) cancellationToken)
 
                     ()
             | _ -> ()
@@ -225,27 +231,24 @@ type OutboxWorker
                         Option.toNullable status
                     )
 
-                    let persist query cancellationToken =
-                        failClaimedOutboxMessage query claimed status error cancellationToken
+                    fun query cancellationToken ->
+                        failClaimedOutboxMessage
+                            query
+                            claimed
+                            settings.RetryClientErrors
+                            body
+                            status
+                            error
+                            cancellationToken
 
-                    // Only report a failure the caller can act on: while retries remain,
-                    // the request is still on its way and nothing is decided yet.
-                    let outcome =
-                        if claimed.Attempts > claimed.MaxRetries then
-                            Some(status, body, Some error)
-                        else
-                            None
-
-                    (persist, outcome)
-
-                let (persist, callbackOutcome) =
+                let persist =
                     match sendResult with
                     | Ok response ->
                         if response.IsTruncated then
                             logger.LogWarning("Response to outbox message {id} is too large and was cut", claimed.Id)
 
                         if response.Status >= 200 && response.Status < 300 then
-                            let persist query cancellationToken =
+                            fun query cancellationToken ->
                                 completeClaimedOutboxMessage
                                     query
                                     claimed.Id
@@ -253,7 +256,6 @@ type OutboxWorker
                                     response.Body
                                     cancellationToken
 
-                            (persist, Some(Some response.Status, response.Body, None))
                         else
                             sprintf
                                 "HTTP %d from %s: %s"
@@ -263,16 +265,26 @@ type OutboxWorker
                             |> failed (Some response.Status) response.Body
                     | Error err -> failed None "" err
 
-                match! persistOutcome connectionString "delivery" claimed.Id persist with
-                | false -> return false
-                | true ->
-                    match callbackOutcome with
-                    | Some(status, body, deliveryError) ->
-                        do! runDeliveryCallback connectionString claimed status body deliveryError
-                    | None -> ()
-
-                    return true
+                return! persistOutcome connectionString "delivery" claimed.Id persist
         }
+
+    let processCallback (connectionString: string) (ct: CancellationToken) =
+        task {
+            let seconds = int (ceil settings.CallbackMaxRunTime.TotalSeconds) + 60
+
+            let! claimed =
+                withShortTransaction loggerFactory connectionString ct (fun query -> tryClaimCallback query seconds ct)
+
+            match claimed with
+            | None -> return false
+            | Some(message, status, body, error, lease) ->
+                do! runDeliveryCallback connectionString message status body error lease
+                return true
+        }
+
+    let cleanup (connectionString: string) (ct: CancellationToken) =
+        withShortTransaction loggerFactory connectionString ct (fun query ->
+            redactCompleted query settings.PayloadRetentionDays ct)
 
     override this.ExecuteAsync(cancellationToken: CancellationToken) : Task =
         if not httpPolicy.Enabled then
@@ -282,5 +294,20 @@ type OutboxWorker
             use _ =
                 cancellationToken.Register(fun () -> graceCts.CancelAfter(settings.ShutdownGracePeriod))
 
-            do! runInstanceWorker logger instancesCache discovery settings.Worker processNext cancellationToken
+            let run config f =
+                runInstanceWorker logger instancesCache discovery config f cancellationToken
+
+            let maintenance =
+                { settings.Worker with
+                    PollDelayMs = 3600000
+                    MaxIdlePollDelayMs = 3600000
+                    MaxParallelInstances = 1 }
+
+            do!
+                Task.WhenAll(
+                    [| run settings.Worker processNext
+                       run settings.Worker processCallback
+                       if settings.PayloadRetentionDays > 0 then
+                           run maintenance cleanup |]
+                )
         }

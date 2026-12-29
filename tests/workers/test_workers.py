@@ -87,7 +87,7 @@ def receiver():
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
             requests.append((self.command, self.path, body))
             time.sleep(0.3)
-            self.send_response(500 if self.path.startswith("/fail") else 200)
+            self.send_response(422 if self.path == "/invalid" else 500 if self.path.startswith("/fail") else 200)
             if self.path.startswith("/huge"):
                 self.send_header("Content-Encoding", "gzip")
             self.end_headers()
@@ -632,9 +632,14 @@ def test_time_triggers_stop_after_max_attempts(client):
     query = f"select attempts, last_error from public.time_trigger_tasks where root_entity_name = 'failing' and row_id = {id}"
     wait_for(lambda: queue_rows(query)[0][1])
 
+    times = (f"select due_at, locked_until from public.time_trigger_tasks "
+             f"where root_entity_name = 'failing' and row_id = {id}")
+    ((due, retry),) = queue_rows(times)
+    assert retry > due
+
     def make_due(extra=""):
         queue_execute(
-            f"update public.time_trigger_tasks set due_at = now() - interval '1 minute' {extra}"
+            f"update public.time_trigger_tasks set locked_until = now() - interval '1 minute' {extra}"
             f" where root_entity_name = 'failing' and row_id = {id}"
         )
 
@@ -645,6 +650,7 @@ def test_time_triggers_stop_after_max_attempts(client):
     time.sleep(6)
     ((attempts, error),) = queue_rows(query)
     assert attempts == 100
+    assert queue_rows(times)[0][0] == due
     assert "Expected failure" in error
 
     # A new time starts from the beginning.
@@ -652,6 +658,62 @@ def test_time_triggers_stop_after_max_attempts(client):
     wait_for(lambda: queue_rows(query)[0][0] == 1)
     transaction(client, {"type": "delete", "entity": {"schema": SCHEMA, "name": "failing"}, "id": id})
     assert queue_rows(query) == []
+
+
+def test_cancel_after_claim(client):
+    # A test-only AFTER trigger changes the event after RETURNING has captured the
+    # claim, but before the worker can open the transaction that runs its script.
+    event = insert(client, SCHEMA, "events", start_at=instant(300))
+    count = f"select count(*) from {SCHEMA}.log"
+    before = queue_rows(count)
+    queue_execute(f"""
+        create or replace function public.worker_test_cancel() returns trigger language plpgsql as $$
+        begin
+          update {SCHEMA}.events set start_at = null where id = new.row_id;
+          return null;
+        end $$;
+        create trigger worker_test_cancel after update of locked_until on public.time_trigger_tasks
+        for each row when (new.root_entity_name = 'events' and new.row_id = {event})
+        execute function public.worker_test_cancel()
+    """)
+    try:
+        # The second event is a barrier: the worker has finished handling the first one.
+        with psycopg.connect(DATABASE_URL) as conn:
+            conn.execute(f"update {SCHEMA}.events set start_at = now() where id = {event}")
+            barrier = conn.execute(f"insert into {SCHEMA}.events (start_at) values (now()) returning id").fetchone()[0]
+        wait_for(lambda: not queue_rows(
+            "select id from public.time_trigger_tasks where root_entity_name = 'events' and due_at <= now()"
+        ))
+        assert queue_rows(count) == [[before[0][0] + 1]]
+        queue_execute(f"delete from {SCHEMA}.events where id in ({event}, {barrier})")
+    finally:
+        queue_execute("drop function public.worker_test_cancel() cascade")
+
+
+def test_schedule_runs_during_trigger_backlog(client, clean_tasks):
+    ((schema_id,),) = rows(client, f"select id from public.schemas where name = '{SCHEMA}'")
+    schedule = insert(client, "public", "action_schedules", schema_id=schema_id, name="fairness",
+                      action_name="mute", schedule_type="ONCE", run_at=instant(300))
+    try:
+        backlog = [
+            {"type": "insert", "entity": {"schema": SCHEMA, "name": "tasks"}, "fields": {"due": instant(-5)}}
+            for _ in range(16)
+        ]
+        transaction(client, *backlog, {
+            "type": "update", "entity": {"schema": "public", "name": "action_schedules"},
+            "id": schedule, "fields": {"run_at": instant(-5)},
+        })
+        wait_for(lambda: len(task_queue("fired")) == 16)
+        wait_for(lambda: queue_rows(f"select last_run_at from public.action_schedules where id = {schedule}")[0][0])
+        # Each job commits in its own transaction on the single test worker.
+        ((earlier,),) = queue_rows(f"""
+            select count(*) from public.time_trigger_fired_rows f, public.action_schedules s
+            where s.id = {schedule} and f.root_entity_name = 'tasks'
+              and f.xmin::text::bigint < s.xmin::text::bigint
+        """)
+        assert earlier <= 8
+    finally:
+        transaction(client, {"type": "delete", "entity": {"schema": "public", "name": "action_schedules"}, "id": schedule})
 
 
 def test_schedules_stop_after_max_attempts(client):
@@ -777,3 +839,26 @@ def test_single_row_attributes_respect_permissions(client):
     resp = read_query(client, query, limit=1)
     assert result_rows(resp) == [["mine"]]
     assert str(resp.json()["result"]["attributes"]["total"]) == "1"
+
+
+def test_outbox_permanent_client_error(client, receiver):
+    url, requests = receiver
+    check(run_action(client, "enqueue", url=url + "/invalid", body="x", maxRetries=2))
+    query = f"select last_status_code, attempts from public.outbox_messages where url = '{url}/invalid' and completed_at is not null"
+    wait_for(lambda: queue_rows(query))
+    assert queue_rows(query) == [[422, 1]]
+    assert len([r for r in requests if r[1] == "/invalid"]) == 1
+
+
+def test_outbox_recovers_expired_callback_without_delivery(client, receiver):
+    url, requests = receiver
+    target = url + "/expired"
+    check(run_action(client, "enqueue", url=target, body="x"))
+    where = f"url = '{target}' and completed_at is not null"
+    wait_for(lambda: queue_rows(f"select id from public.outbox_messages where {where}"))
+    # Simulate the durable state after a process died while holding the callback lease.
+    queue_execute(f"""update public.outbox_messages set callback_schema = '{SCHEMA}', callback_name = 'mute',
+                      locked_until = now() - interval '1 minute' where {where}""")
+    assert callback_result(target) is None
+    assert queue_rows(f"select locked_until, attempts from public.outbox_messages where {where}") == [[None, 1]]
+    assert len([r for r in requests if r[1] == "/expired"]) == 1
